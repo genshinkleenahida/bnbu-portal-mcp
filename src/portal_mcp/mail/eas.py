@@ -9,6 +9,7 @@ A full sync uses filter 0 and replaces that folder's sync state.
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import os
 import secrets
 import sqlite3
@@ -46,8 +47,20 @@ class _Restart(Exception):
 
 
 def mail_dir() -> Path:
-    """SQLite cache, sync lock and device id. Delete this folder to wipe the local mailbox copy."""
+    """Parent of every mailbox cache. Delete this folder to wipe every local copy."""
     d = config_dir() / "mail"
+    d.mkdir(parents=True, exist_ok=True)
+    try:
+        os.chmod(d, 0o700)
+    except OSError:
+        pass
+    return d
+
+
+def account_dir(user: str, host: str) -> Path:
+    """One cache per address and server. The directory name is a hash, not the address."""
+    digest = hashlib.sha256(f"{user.strip().lower()}\n{host}".encode()).hexdigest()[:20]
+    d = mail_dir() / digest
     d.mkdir(parents=True, exist_ok=True)
     try:
         os.chmod(d, 0o700)
@@ -126,7 +139,7 @@ class Eas:
             raise MailError("Put the password in the keychain or EXMAIL_PASSWORD, not in the server URL.")
         if parsed.scheme not in ("https", "http") or not parsed.netloc:
             raise MailError(f"Bad mail server URL: {self.host}")
-        self.dir = Path(directory) if directory is not None else mail_dir()
+        self.dir = Path(directory) if directory is not None else account_dir(user, self.host)
         self.dir.mkdir(parents=True, exist_ok=True)
         try:
             os.chmod(self.dir, 0o700)
@@ -141,9 +154,23 @@ class Eas:
         with self._flock():
             self.device_id = self._meta("device_id") or self._meta("device_id", "pm" + secrets.token_hex(8))
             self.policy_key = self._meta("policy_key") or "0"
+            self._bind_account()
         if not self.device_id or len(self.device_id) > 32 or not self.device_id.replace("-", "").isalnum():
             raise MailError("Stored device id is unusable; delete the mail config folder and sync again.")
         self.http = httpx.Client(timeout=120, transport=transport, headers={"User-Agent": f"portal-mcp/{__version__}"})
+
+    def _bind_account(self) -> None:
+        """Caller holds the sync lock. A different address or server must not see the previous mailbox."""
+        ident = f"{self.user.strip().lower()}\n{self.host}"
+        stored = self._meta("account")
+        if stored and stored != ident:
+            self.db.execute("DELETE FROM messages")
+            self.db.execute("DELETE FROM folders")
+            self.db.execute("DELETE FROM meta WHERE k IN ('folder_key', 'policy_key')")
+            self.policy_key = "0"
+            self.db.commit()
+        if stored != ident:
+            self._meta("account", ident)
 
     def _harden_db(self) -> None:
         try:
@@ -243,17 +270,32 @@ class Eas:
         if status != "1":
             raise MailError(f"FolderSync status {status}")
         ch = root.find("Changes")
+        seen = []
         for n in (ch.children if ch else []):
-            if n.name in ("Add", "Update"):
+            sid = n.text("ServerId")
+            if n.name in ("Add", "Update") and sid:
+                seen.append(sid)
                 self.db.execute(
                     "INSERT INTO folders(id,parent,name,type) VALUES (?,?,?,?) ON CONFLICT(id) DO UPDATE SET "
                     "parent=excluded.parent, name=excluded.name, type=excluded.type",
-                    (n.text("ServerId"), n.text("ParentId"), n.text("DisplayName"), int(n.text("Type", "0"))))
-            elif n.name == "Delete":
-                self.db.execute("DELETE FROM folders WHERE id=?", (n.text("ServerId"),))
-                self.db.execute("DELETE FROM messages WHERE folder=?", (n.text("ServerId"),))
+                    (sid, n.text("ParentId"), n.text("DisplayName"), int(n.text("Type", "0"))))
+            elif n.name == "Delete" and sid:
+                self._drop_folder(sid)
+        if key == "0":
+            # A zero key is a full snapshot. Removals are not replayed as Delete commands.
+            if seen:
+                marks = ",".join("?" * len(seen))
+                stale = self.db.execute(f"SELECT id FROM folders WHERE id NOT IN ({marks})", seen).fetchall()
+            else:
+                stale = self.db.execute("SELECT id FROM folders").fetchall()
+            for (fid,) in stale:
+                self._drop_folder(fid)
         self._meta("folder_key", root.text("SyncKey"))
         self.db.commit()
+
+    def _drop_folder(self, fid: str) -> None:
+        self.db.execute("DELETE FROM messages WHERE folder=?", (fid,))
+        self.db.execute("DELETE FROM folders WHERE id=?", (fid,))
 
     def folders(self, refresh: bool = False) -> list[dict]:
         with self._flock():
@@ -384,33 +426,70 @@ class Eas:
         total = self.db.execute("SELECT COUNT(*) FROM messages").fetchone()[0]
         return {"requested": WINDOW_ALL if full else WINDOW_90D, "messages": total, "folders": folders}
 
-    def _apply(self, fid: str, cmds: Node | None) -> None:
+    def _node_text(self, node: Node | None) -> str:
+        if node is None or node.value is None:
+            return ""
+        if isinstance(node.value, bytes):
+            return node.value.decode("utf-8", "replace")
+        return str(node.value)
+
+    def _message_patch(self, d: Node) -> dict:
+        """Fields actually present on an Add or Change. Omitted fields are left out."""
         import json
+        patch = {}
+        for col, tag in (("subject", "Subject"), ("sender", "From"), ("recipients", "To"),
+                         ("cc", "Cc"), ("date_utc", "DateReceived")):
+            node = d.find(tag)
+            if node is not None:
+                patch[col] = self._node_text(node)
+        if d.find("Read") is not None:
+            patch["is_read"] = int(d.text("Read", "0") or 0)
+        if d.find("Importance") is not None:
+            patch["importance"] = int(d.text("Importance", "1") or 1)
+        body = d.find("Body")
+        if body is not None:
+            patch["body"] = self._node_text(body.find("Data"))
+        atts = d.find("Attachments")
+        if atts is not None:
+            patch["attachments"] = json.dumps([
+                {"name": a.text("DisplayName") or a.text("AttName"),
+                 "size": a.text("EstimatedDataSize") or a.text("AttSize")}
+                for a in atts.children])
+        return patch
+
+    def _write_message(self, fid: str, sid: str, values: dict) -> None:
+        self.db.execute(
+            "INSERT OR REPLACE INTO messages VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+            (fid, sid, values["subject"], values["sender"], values["recipients"], values["cc"],
+             values["date_utc"], values["is_read"], values["importance"], values["attachments"], values["body"]))
+
+    def _apply(self, fid: str, cmds: Node | None) -> None:
+        blank = {"subject": "", "sender": "", "recipients": "", "cc": "", "date_utc": "",
+                 "is_read": 0, "importance": 1, "attachments": "[]", "body": ""}
         for c in (cmds.children if cmds else []):
             sid = c.text("ServerId")
+            if not sid:
+                continue
             if c.name in ("Delete", "SoftDelete"):
                 self.db.execute("DELETE FROM messages WHERE folder=? AND sid=?", (fid, sid))
                 continue
             d = c.find("ApplicationData")
-            if d is None:
+            if d is None or c.name not in ("Add", "Change"):
                 continue
-            body = d.find("Body")
-            body_txt = body.text("Data", "") if body is not None else None
-            atts = []
-            node = d.find("Attachments")
-            for a in (node.children if node else []):
-                atts.append({"name": a.text("DisplayName") or a.text("AttName"),
-                             "size": a.text("EstimatedDataSize") or a.text("AttSize")})
+            patch = self._message_patch(d)
             if c.name == "Add":
-                self.db.execute(
-                    "INSERT OR REPLACE INTO messages VALUES (?,?,?,?,?,?,?,?,?,?,?)",
-                    (fid, sid, d.text("Subject", ""), d.text("From", ""), d.text("To", ""), d.text("Cc", ""),
-                     d.text("DateReceived", ""), int(d.text("Read", "0") or 0), int(d.text("Importance", "1") or 1),
-                     json.dumps(atts), body_txt or ""))
-            elif c.name == "Change" and d.find("Read") is not None:
-                # A change lists only the fields that moved. Read-flag updates are the common case.
-                self.db.execute("UPDATE messages SET is_read=? WHERE folder=? AND sid=?",
-                                (int(d.text("Read", "0") or 0), fid, sid))
+                self._write_message(fid, sid, {**blank, **patch})
+                continue
+            row = self.db.execute(
+                "SELECT subject, sender, recipients, cc, date_utc, is_read, importance, attachments, body "
+                "FROM messages WHERE folder=? AND sid=?", (fid, sid)).fetchone()
+            if row is None:
+                self._write_message(fid, sid, {**blank, **patch})
+                continue
+            current = dict(zip(("subject", "sender", "recipients", "cc", "date_utc", "is_read",
+                                "importance", "attachments", "body"), row))
+            if patch:
+                self._write_message(fid, sid, {**current, **patch})
 
     def fetch_mime(self, fid: str, sid: str) -> bytes:
         root = self.post("ItemOperations", E("ItemOperations:ItemOperations", E("ItemOperations:Fetch",

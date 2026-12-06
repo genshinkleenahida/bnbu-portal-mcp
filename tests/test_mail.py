@@ -2,7 +2,7 @@
 import json
 from datetime import datetime, timedelta, timezone
 from email.message import EmailMessage
-from email.utils import formatdate
+from email.utils import formatdate, parseaddr
 from pathlib import Path
 
 import httpx
@@ -191,8 +191,13 @@ def test_device_id_is_random_and_stable(tmp_path):
 def test_cache_lives_under_config_dir(tmp_path, monkeypatch):
     monkeypatch.setenv("ISPACE_CONFIG_DIR", str(tmp_path))
     c = Eas(USER, PW, host="https://exmail.test", transport=httpx.MockTransport(lambda r: httpx.Response(500)))
-    assert c.dir == tmp_path / "mail"
-    assert (tmp_path / "mail" / "cache.sqlite3").is_file()
+    other = Eas("other@bnbu.edu.cn", PW, host="https://exmail.test",
+                transport=httpx.MockTransport(lambda r: httpx.Response(500)))
+    assert c.dir.parent == tmp_path / "mail" and c.dir != other.dir
+    assert USER not in str(c.dir)
+    assert (c.dir / "cache.sqlite3").is_file()
+    again = Eas(USER, PW, host="https://exmail.test", transport=httpx.MockTransport(lambda r: httpx.Response(500)))
+    assert again.dir == c.dir and again.device_id == c.device_id
 
 
 def test_host_and_rejected_login(tmp_path, monkeypatch):
@@ -473,6 +478,118 @@ def test_credentials_env_and_mail_login_logout(monkeypatch, capsys):
     monkeypatch.delenv("EXMAIL_USER")
     cli.main(["mail", "logout"])
     assert Mem.store == {}
+
+
+def test_switching_account_hides_the_previous_mailbox(tmp_path):
+    transport = httpx.MockTransport(lambda r: httpx.Response(500))
+    first = Eas("a@bnbu.edu.cn", PW, host="https://exmail.test", directory=tmp_path, transport=transport)
+    first.db.execute(
+        "INSERT INTO folders(id,parent,name,type,synckey,complete,synced_at,window) VALUES (?,?,?,?,?,?,?,?)",
+        ("2", "0", "Inbox", 2, "k", 1, 1, "90d"))
+    first.db.execute("INSERT INTO messages VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                     ("2", "m", "Secret subject", "x@bnbu.edu.cn", "", "", "2026-12-01T00:00:00.000Z", 0, 1, "[]", "secret body"))
+    first.db.execute("INSERT OR REPLACE INTO meta VALUES ('folder_key','9')")
+    first.db.execute("INSERT OR REPLACE INTO meta VALUES ('policy_key','old-policy')")
+    first.db.commit()
+    second = Eas("b@bnbu.edu.cn", PW, host="https://exmail.test", directory=tmp_path, transport=transport)
+    assert second.device_id == first.device_id
+    assert second.policy_key == "0"
+    assert second.db.execute("SELECT COUNT(*) FROM messages").fetchone()[0] == 0
+    assert second.db.execute("SELECT COUNT(*) FROM folders").fetchone()[0] == 0
+    assert second.db.execute("SELECT v FROM meta WHERE k='folder_key'").fetchone() is None
+
+
+def test_folder_resync_drops_folders_the_server_no_longer_has(tmp_path):
+    def handler(req: httpx.Request) -> httpx.Response:
+        key = decode(req.content).text("SyncKey")
+        if key == "stale":
+            body = E("FolderHierarchy:FolderSync", E("FolderHierarchy:Status", value="9"))
+        else:
+            body = E("FolderHierarchy:FolderSync", E("FolderHierarchy:Status", value="1"),
+                     E("FolderHierarchy:SyncKey", value="fk2"),
+                     E("FolderHierarchy:Changes",
+                       E("FolderHierarchy:Add", E("FolderHierarchy:ServerId", value="2"),
+                         E("FolderHierarchy:ParentId", value="0"),
+                         E("FolderHierarchy:DisplayName", value="Inbox"),
+                         E("FolderHierarchy:Type", value="2"))))
+        return httpx.Response(200, content=encode(body))
+
+    c = Eas(USER, PW, host="https://exmail.test", directory=tmp_path, transport=httpx.MockTransport(handler))
+    c.db.execute("INSERT INTO folders(id,parent,name,type) VALUES ('2','0','Inbox',2), ('99','0','Gone',1)")
+    c.db.execute("INSERT INTO messages VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                 ("99", "m", "gone", "", "", "", "", 0, 1, "[]", "old"))
+    c.db.execute("INSERT OR REPLACE INTO meta VALUES ('folder_key','stale')")
+    c.db.commit()
+    names = [f["name"] for f in c.folders(refresh=True)]
+    assert names == ["Inbox"]
+    assert c.db.execute("SELECT COUNT(*) FROM messages WHERE folder='99'").fetchone()[0] == 0
+
+
+def test_change_updates_only_the_fields_the_server_sent(tmp_path):
+    def handler(req: httpx.Request) -> httpx.Response:
+        change = E("AirSync:Change", E("AirSync:ServerId", value="m1"),
+                   E("AirSync:ApplicationData", E("Email:Subject", value="Edited draft")))
+        body = E("AirSync:Sync", E("AirSync:Collections", E("AirSync:Collection",
+                 E("AirSync:SyncKey", value="k2"), E("AirSync:CollectionId", value="2"),
+                 E("AirSync:Status", value="1"), E("AirSync:Commands", change))))
+        return httpx.Response(200, content=encode(body))
+
+    c = Eas(USER, PW, host="https://exmail.test", directory=tmp_path, transport=httpx.MockTransport(handler))
+    c.db.execute(
+        "INSERT INTO folders(id,parent,name,type,synckey,complete,synced_at,window) VALUES (?,?,?,?,?,?,?,?)",
+        ("2", "0", "Inbox", 2, "k1", 0, 0, ""))
+    c.db.execute("INSERT INTO messages VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                 ("2", "m1", "Old subject", "me@bnbu.edu.cn", "a@bnbu.edu.cn", "", "2026-12-01T00:00:00.000Z",
+                  0, 1, "[]", "keep this body"))
+    c.db.commit()
+    assert c.sync_folder("2", max_age=0)["synced"] is True
+    row = c.db.execute("SELECT subject, body, recipients, synckey FROM messages JOIN folders ON folders.id=messages.folder").fetchone()
+    assert row[0] == "Edited draft" and row[1] == "keep this body" and row[2] == "a@bnbu.edu.cn"
+    assert row[3] == "k2"
+
+
+def test_quoted_display_name_survives_reply(tmp_path):
+    assert parseaddr(mail._addrs('"Doe, Jane" <jane@bnbu.edu.cn>')[0]) == ("Doe, Jane", "jane@bnbu.edu.cn")
+    orig = EmailMessage()
+    orig["From"] = '"Doe, Jane" <jane@bnbu.edu.cn>'
+    orig["To"] = USER
+    orig["Subject"] = "Hello"
+    orig["Message-ID"] = "<jane@bnbu.edu.cn>"
+    orig["Date"] = formatdate(localtime=False)
+    orig.set_content("hi")
+    fake = FakeServer(mime=orig.as_bytes())
+    mail.set_client(_client(tmp_path, fake))
+    preview = mail.mail_send(body="Thanks", reply_to_id="2:abc")
+    assert preview["sent"] is False
+    assert parseaddr(preview["preview"]["to"][0]) == ("Doe, Jane", "jane@bnbu.edu.cn")
+    assert "SendMail" not in fake.commands()
+
+
+def test_attached_email_is_saved_without_the_wrapper(tmp_path):
+    inner = EmailMessage()
+    inner["From"] = "inner@bnbu.edu.cn"
+    inner["To"] = USER
+    inner["Subject"] = "Inner subject"
+    inner["Date"] = formatdate(localtime=False)
+    inner["Message-ID"] = "<inner@bnbu.edu.cn>"
+    inner.set_content("inside the attachment")
+    outer = EmailMessage()
+    outer["From"] = "teacher@bnbu.edu.cn"
+    outer["To"] = USER
+    outer["Subject"] = "Outer"
+    outer["Date"] = formatdate(localtime=False)
+    outer["Message-ID"] = "<outer@bnbu.edu.cn>"
+    outer.set_content("see attached")
+    outer.add_attachment(inner, filename="forward.eml")
+    fake = FakeServer(mime=outer.as_bytes())
+    mail.set_client(_client(tmp_path, fake))
+    read = mail.mail_read("2:1")
+    saved_size = read["attachments"][0]["size"]
+    saved = mail.mail_download_attachment("2:1", "forward.eml", dest_dir=str(tmp_path / "out"))
+    assert saved["bytes"] == saved_size
+    opened = mail.parse_mime(Path(saved["saved_to"]).read_bytes())
+    assert str(opened["Subject"]) == "Inner subject"
+    assert "inside the attachment" in mail.plain_body(opened)
 
 
 def test_cli_help_and_server_exposes_mail_tools(capsys):

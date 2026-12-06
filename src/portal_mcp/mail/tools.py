@@ -10,7 +10,7 @@ import mimetypes
 import re
 from datetime import datetime, timedelta, timezone
 from email.message import EmailMessage
-from email.utils import formatdate, getaddresses, make_msgid, parseaddr
+from email.utils import formataddr, formatdate, getaddresses, make_msgid, parseaddr
 from pathlib import Path
 
 from ..client import fmt_time
@@ -147,16 +147,26 @@ def plain_body(msg: EmailMessage) -> str:
     return ""
 
 
+def attachment_bytes(part) -> bytes:
+    """Bytes to save. An attached message is the enclosed mail, not the MIME wrapper around it."""
+    if part.get_content_type() == "message/rfc822":
+        payload = part.get_payload()
+        if isinstance(payload, list) and payload and hasattr(payload[0], "as_bytes"):
+            return payload[0].as_bytes()
+        raw = part.get_payload(decode=True)
+        return raw or b""
+    return part.get_payload(decode=True) or b""
+
+
 def attachments_of(msg: EmailMessage) -> list[dict]:
     out = []
     for i, p in enumerate(msg.iter_attachments()):
         if p.get_content_type() == "message/rfc822":
-            inner = p.get_payload(0) if p.is_multipart() else None
+            inner = p.get_payload(0) if isinstance(p.get_payload(), list) else None
             name = p.get_filename() or ((inner["Subject"] if inner is not None else None) or "message") + ".eml"
-            data = p.as_bytes()
         else:
             name = p.get_filename() or f"attachment-{i + 1}{mimetypes.guess_extension(p.get_content_type()) or ''}"
-            data = p.get_payload(decode=True) or b""
+        data = attachment_bytes(p)
         out.append({"name": name, "content_type": p.get_content_type(), "size": len(data), "_part": p})
     for p in msg.walk():
         if p.get_content_disposition() == "inline" and p.get_filename() and not any(p is a["_part"] for a in out):
@@ -335,7 +345,7 @@ def mail_download_attachment(id: str, name: str, dest_dir: str = "") -> dict:
         raise MailError(f"{which} attachment matches {name!r}. Available: {[a['name'] for a in atts]}")
     a = hit[0]
     part = a["_part"]
-    data = part.as_bytes() if part.get_content_type() == "message/rfc822" else (part.get_payload(decode=True) or b"")
+    data = attachment_bytes(part)
     dest = Path(dest_dir).expanduser() if dest_dir else Path.home() / "Downloads" / "portal-mcp-mail"
     dest.mkdir(parents=True, exist_ok=True)
     safe = safe_filename(a["name"])
@@ -388,8 +398,10 @@ def _addrs(v) -> list[str]:
         if any(c in str(it) for c in "\r\n"):
             raise MailError("Invalid email address.")
         for name, addr in getaddresses([str(it).replace(";", ",")]):
+            if any(c in f"{name}{addr}" for c in "\r\n"):
+                raise MailError("Invalid email address.")
             if addr:
-                out.append(f"{name} <{addr}>" if name else addr)
+                out.append(formataddr((name, addr)))
     if not out and any(str(it).strip() for it in items):
         raise MailError("Invalid email address.")
     for o in out:

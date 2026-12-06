@@ -53,7 +53,7 @@ portal-mcp mail send --to yourname@bnbu.edu.cn --subject "你好" --body "正文
 邮件缓存（主题、地址、每封正文最多前 20000 字）只留在你这台电脑上：
 
 - 删密码：`portal-mcp mail logout`（不会动 iSpace 的密码）。
-- 删缓存和本机随机设备号：删掉配置目录里的 `mail` 文件夹。Linux 默认 `~/.config/portal-mcp/mail`（或 `$XDG_CONFIG_HOME/portal-mcp/mail`），macOS `~/Library/Application Support/portal-mcp/mail`，Windows `%LOCALAPPDATA%\portal-mcp\mail`。下次同步会生成一个新的设备号。设置 `ISPACE_CONFIG_DIR` 可以换配置目录。
+- 删缓存和本机随机设备号：删掉配置目录里的 `mail` 文件夹。每个邮箱在里面有自己的子目录（名字是地址和服务器的哈希，不是邮箱地址本身），换账号不会看到上一个邮箱的信。Linux 默认 `~/.config/portal-mcp/mail`（或 `$XDG_CONFIG_HOME/portal-mcp/mail`），macOS `~/Library/Application Support/portal-mcp/mail`，Windows `%LOCALAPPDATA%\portal-mcp\mail`。删掉对应子目录或整个 `mail` 文件夹后，下次同步会生成一个新的设备号。设置 `ISPACE_CONFIG_DIR` 可以换配置目录。
 - 哪些通知和邮件已经提醒过，记在同一配置目录的 `notice_state.json` 里。删掉这个文件会把它们重新当成没看过。
 
 ## 注意
@@ -121,7 +121,7 @@ New mail shows up in `new-notices` and `watch`. The first look only alerts on th
 The cache (subjects, addresses, and the first 20,000 characters of each body) stays on this computer:
 
 - Remove the password with `portal-mcp mail logout` (this does not touch the iSpace password).
-- Remove the cache and the random device id by deleting the `mail` folder in the config directory. Linux: `~/.config/portal-mcp/mail` (or `$XDG_CONFIG_HOME/portal-mcp/mail`). macOS: `~/Library/Application Support/portal-mcp/mail`. Windows: `%LOCALAPPDATA%\portal-mcp\mail`. The next sync creates a new device id. `ISPACE_CONFIG_DIR` relocates the config directory.
+- Remove the cache and the random device id by deleting the `mail` folder in the config directory. Each mailbox has its own subdirectory there (a hash of the address and server, not the address itself), so switching accounts does not show the previous mailbox. Linux: `~/.config/portal-mcp/mail` (or `$XDG_CONFIG_HOME/portal-mcp/mail`). macOS: `~/Library/Application Support/portal-mcp/mail`. Windows: `%LOCALAPPDATA%\portal-mcp\mail`. Deleting that subdirectory, or the whole `mail` folder, makes the next sync create a new device id. `ISPACE_CONFIG_DIR` relocates the config directory.
 - Ids of notices and messages already shown are in `notice_state.json` in that same config directory. Delete that file to treat them as unseen again.
 
 ### Notes
