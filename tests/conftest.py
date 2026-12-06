@@ -130,11 +130,16 @@ def site(tmp_path, monkeypatch):
     monkeypatch.setenv("ISPACE_CONFIG_DIR", str(tmp_path / "cfg"))
     monkeypatch.setenv("ISPACE_USERNAME", "u1")
     monkeypatch.setenv("ISPACE_PASSWORD", PW)
+    for k in ("EXMAIL_USER", "EXMAIL_PASSWORD", "EXMAIL_HOST"):
+        monkeypatch.delenv(k, raising=False)
     LOG.update(calls=[], submitted=[], saved=[], uploads=[], next_itemid=1)
     EVAL["open"] = True
     from portal_mcp import tools
+    from portal_mcp.mail import tools as mail_tools
     tools._client = tools._portal = None
+    mail_tools.reset_client()
     yield url
     tools._client = tools._portal = None
+    mail_tools.reset_client()
     srv.shutdown()
     srv.server_close()

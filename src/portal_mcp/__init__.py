@@ -1,2 +1,2 @@
-"""MCP server and CLI for BNBU iSpace."""
-__version__ = "0.1.0"
+"""MCP server and CLI for BNBU iSpace and school mail."""
+__version__ = "0.2.0"

@@ -76,13 +76,16 @@ def search_text(keywords: list[str] | None = None, courseids: list[int] | None =
     return textinfo.search_text(client(), keywords, courseids, messages)
 
 
-def new_notices(mark_seen: bool = True) -> dict:
-    """Notices not shown before (first run: last 7 days). mark_seen keeps them from showing again."""
-    return notices.new_notices(client(), mark_seen)
+def new_notices(mark_seen: bool = True, mail_from: str = "") -> dict:
+    """Notices not shown before (first run: last 7 days), including new Inbox mail.
+
+    mail_from limits mail alerts to a domain or sender substring, for example '@bnbu.edu.cn'.
+    mark_seen keeps them from showing again. Mail is skipped when school mail is not logged in."""
+    return notices.new_notices(client(), mark_seen, mail_from=mail_from)
 
 
 def mark_notices_seen() -> dict:
-    """Treat all current notices as seen."""
+    """Treat all current notices and Inbox mail as seen."""
     return notices.mark_notices_seen(client())
 
 

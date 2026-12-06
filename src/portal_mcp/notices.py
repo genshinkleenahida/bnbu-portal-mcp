@@ -1,6 +1,12 @@
-"""New-notice reminders: a small local last-seen file (no secrets) so each notice is reported once, and `watch`."""
+"""New-notice reminders: a small local last-seen file (no secrets) so each notice is reported once, and `watch`.
+
+Inbox mail is included when school mail is logged in. The first time mail is seen, only the last 7 days can alert;
+older cached messages are marked seen so a later full sync does not replay the whole mailbox. `mail_from` limits
+which senders alert. Every inbox message from that check is still marked seen, so each message alerts at most once.
+"""
 import json
 import os
+import sqlite3
 import subprocess
 import sys
 import time
@@ -47,22 +53,55 @@ def collect(c: ISpace) -> list[dict]:
              "date": x["date"], "ts": x["ts"], "text": x["text"]} for k, s, x in items]
 
 
-def new_notices(c: ISpace, mark_seen: bool = True, now: float = 0) -> dict:
-    """Notices not shown before. The first run returns only the last 7 days and sets the baseline."""
+def _inbox():
+    """(messages, error). messages is None when mail is not logged in or the mailbox could not be read."""
+    try:
+        from .mail.eas import MailError
+        from .mail.tools import inbox_for_notices, mail_configured, sender_matches
+    except ImportError:
+        return None, None, None
+    if not mail_configured():
+        return None, None, None
+    try:
+        return inbox_for_notices(), None, sender_matches
+    except (MailError, OSError, sqlite3.Error) as e:
+        return None, str(e), None
+
+
+def new_notices(c: ISpace, mark_seen: bool = True, now: float = 0, mail_from: str = "") -> dict:
+    """Notices not shown before. The first run returns only the last 7 days and sets the baseline.
+
+    Inbox mail uses its own baseline (`mail_since`), set the first time the mailbox is read, so joining mail
+    later does not dump the cached window. mail_from (for example '@bnbu.edu.cn', or a sender substring) limits
+    which of those messages are returned."""
     now = now or time.time()
     st = _load()
     first, st = st is None, st or {}
     seen, items = st.setdefault("seen", {}), collect(c)
-    fresh = [i for i in items if i["key"] not in seen and (not first or i["ts"] >= now - FIRST_RUN_DAYS * 86400)]
+    cutoff = now - FIRST_RUN_DAYS * 86400
+    fresh = [i for i in items if i["key"] not in seen and (not first or i["ts"] >= cutoff)]
+    mail_items, mail_error, matches = _inbox()
+    if mail_items is not None:
+        baseline = st.get("mail_since", cutoff)
+        for i in mail_items:
+            if i["key"] not in seen and i["ts"] >= baseline and matches(i.get("from") or "", mail_from):
+                fresh.append(i)
     if mark_seen:
         for i in items:
             seen.setdefault(i["key"], now)
+        if mail_items is not None:
+            st.setdefault("mail_since", st.get("mail_since", cutoff))
+            for i in mail_items:
+                seen.setdefault(i["key"], now)
         _save(st, now)
-    return {"first_run": first, "notices": sorted(fresh, key=lambda x: x["ts"], reverse=True)}
+    res = {"first_run": first, "notices": sorted(fresh, key=lambda x: x["ts"], reverse=True)}
+    if mail_error:
+        res["mail_error"] = mail_error
+    return res
 
 
 def mark_notices_seen(c: ISpace) -> dict:
-    new_notices(c)  # marks everything currently visible as seen
+    new_notices(c)  # marks everything currently visible, including Inbox mail, as seen
     return {"ok": True}
 
 
@@ -98,14 +137,21 @@ def notify(title: str, body: str) -> bool:
 
 
 def watch(c: ISpace, interval: float = 30.0, deadlines: float = 0.0, once: bool = False,
-          out=print, sleep=time.sleep, push=notify) -> list[str]:
-    """Poll every `interval` minutes: print new notices (and assignments due within `deadlines` hours) and
-    show a desktop notification. --once polls a single time."""
+          out=print, sleep=time.sleep, push=notify, mail_from: str = "") -> list[str]:
+    """Poll every `interval` minutes: print new notices and Inbox mail (and assignments due within `deadlines` hours)
+    and show a desktop notification. mail_from (for example '@bnbu.edu.cn') limits which senders can alert.
+    --once polls a single time."""
     while True:
         lines, heads = [], []
         try:
-            for n in new_notices(c)["notices"]:
-                lines.append(f"{n['date']} {n['source']} [{n['course'] or ''}]: {n['title']}")
+            res = new_notices(c, mail_from=mail_from)
+            if res.get("mail_error"):
+                out("mail: " + res["mail_error"])
+            for n in res["notices"]:
+                if n["source"] == "mail":
+                    lines.append(f"{n['date']} mail [{n.get('from') or ''}]: {n['title']}")
+                else:
+                    lines.append(f"{n['date']} {n['source']} [{n['course'] or ''}]: {n['title']}")
                 heads.append(n["title"])
             for r in due_soon(c, deadlines) if deadlines else []:
                 lines.append(f"DUE {r['due']} ({r['in']}): {r['course']} / {r['name']}")
