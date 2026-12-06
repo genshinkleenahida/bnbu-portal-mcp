@@ -46,11 +46,13 @@ portal-mcp mail send --to yourname@bnbu.edu.cn --subject "你好" --body "正文
 
 第一次同步大约最近 **90 天**。ActiveSync 没有刚好 90 天的选项，用的是协议里的「3 个月」。`portal-mcp mail sync --full`（工具里 `mail_sync` 的 `full=true`）会把整个邮箱下载到本机。这台服务器没有搜索命令，所以搜索只覆盖已经缓存的信。
 
-如果开了「安全登录」，网页登录密码不能用来同步。请到网页版邮箱生成**客户端专用密码**（设置 → 账号 → 客户端专用密码），用完整邮箱地址和这个专用密码登录。没有系统钥匙串时，可以用环境变量 `EXMAIL_USER` 和 `EXMAIL_PASSWORD`（可选 `EXMAIL_HOST`）。
+同步会逐页保存邮件及对应的同步标记。每次调用单个文件夹最多请求 100 页。若提示达到上限，再运行同一命令即可从已保存的进度继续。遇到无效响应时，该页会回滚。升级到 0.2.1 后，缺少账号标记的旧缓存会重新从服务器同步；已标明归属且同步标记有效的缓存可继续使用。
+
+如果开了「安全登录」，网页登录密码不能用来同步。请到网页版邮箱生成**客户端专用密码**（设置 → 账号 → 客户端专用密码），用完整邮箱地址和这个专用密码登录。没有系统钥匙串时，可以用环境变量 `EXMAIL_USER` 和 `EXMAIL_PASSWORD`（可选 `EXMAIL_HOST`）。自定义邮箱和学校服务地址需要 HTTPS；仅本机回环地址可用 HTTP。
 
 新邮件会进入 `new-notices` 和 `watch`。每个邮箱第一次成功检查时，只提醒最近 7 天的邮件。`--mail-from @bnbu.edu.cn` 按域名筛选，也可以填写发件人姓名或地址中的一段文字。正式检查会把本轮读到的所有邮件记为已处理。`new-notices --no-mark-seen` 可以预览结果。
 
-`new-notices` 的 JSON 结果在 `sources` 中列出各来源的状态。部分来源失败时，其余来源仍可返回结果。普通通知和私信会分页补读，遇到不完整的页面会保留上次进度。`mark-notices-seen` 在已配置来源未查完时返回 `ok: false`。CLI 将诊断写入标准错误。
+`new-notices` 的 JSON 结果在 `sources` 中列出各来源的状态。部分来源失败时，其余来源仍可返回结果。遇到格式错误的论坛、帖子或课程条目，已读到的其他内容仍会返回。公告提醒会分页检查每个论坛，每次最多读取 60 个讨论，再探测是否还有内容。超出范围且无法确认已覆盖本次窗口时，来源标为部分完成。普通通知和私信也会分页补读；来源不完整时保留上次进度。`mark-notices-seen` 在已配置来源未查完时返回 `ok: false`。CLI 将诊断写入标准错误。
 
 `watch` 的桌面通知失败后，会在同一账号下次检查时补发，包括重新启动后的 `watch --once`。同一配置目录建议仅运行一个桌面轮询进程。并行投递，或系统接收通知后进程在保存确认前退出，都可能让同一弹窗出现两次。
 
@@ -119,11 +121,15 @@ portal-mcp mail send --to yourname@bnbu.edu.cn --subject "Hello" --body "Text"
 
 The first sync covers about the last **90 days**. ActiveSync has no exact 90-day filter, so this uses the protocol's 3-month value. `portal-mcp mail sync --full` (tool: `mail_sync` with `full=true`) downloads the whole mailbox onto this computer. The server has no Search command, so search only covers mail already in the cache.
 
-If secure login is enabled, the website password will not work. Create a **client-specific password** in the web mailbox (Settings → Account → client-specific password) and log in with your full address plus that password. Where there is no OS keychain, set `EXMAIL_USER` and `EXMAIL_PASSWORD` (optional `EXMAIL_HOST`).
+Each page and its sync key are saved together. A sync makes at most 100 requests per folder. If it reaches that limit, run the same command again to resume. An invalid page is rolled back. Version 0.2.1 rebuilds old caches without an account marker from the server and reuses caches with a matching owner and valid sync state.
+
+If secure login is enabled, the website password will not work. Create a **client-specific password** in the web mailbox (Settings → Account → client-specific password) and log in with your full address plus that password. Where there is no OS keychain, set `EXMAIL_USER` and `EXMAIL_PASSWORD` (optional `EXMAIL_HOST`). Custom mail and campus service URLs require HTTPS, except for HTTP on loopback addresses.
 
 New mail shows up in `new-notices` and `watch`. Each mailbox starts with a seven-day window. Use `--mail-from @bnbu.edu.cn` for one sender domain, or pass a substring of the sender's name or address. A marking check records all observed messages, including those excluded by the sender filter. Use `new-notices --no-mark-seen` to preview.
 
 The `sources` field in `new-notices` reports the outcome for each source. Available sources continue returning results during an outage. Notifications and direct messages are paged, with the previous scan boundary retained on incomplete reads. `mark-notices-seen` returns `ok: false` when a configured source could not complete. CLI diagnostics go to stderr.
+
+Reminder collection keeps valid posts and course items if a sibling entry is malformed. It checks up to 60 discussions per forum, then probes for another page. If coverage of the scan window is still uncertain, the source reports a partial result and keeps its previous checkpoint.
 
 A failed desktop notification is retried on the next check for that account, including after a restart with `watch --once`. Run one desktop watcher per config directory. Concurrent desktop deliveries or a process exiting after the OS accepts a notification but before acknowledgment can produce a duplicate popup.
 

@@ -99,12 +99,13 @@ def test_evaluation_picks_best_by_label_not_by_position():
     assert evaluation.build_plan(odd)["problems"] and evaluation.build_plan({"questions": [], "texts": []})["problems"]
 
 
-def test_evaluate_submits(site):
-    res = tools.mis_evaluate("Compilers")
-    assert res["results"][0]["submitted"] and res["still_pending"] == 1
+@pytest.mark.parametrize("single", [True, False])
+def test_evaluate_submits(site, single):
+    res = tools.mis_evaluate("Compilers") if single else tools.mis_evaluate_all()
+    assert res["results"][0]["submitted"] and res["still_pending"] == 0
     sec, form = LOG["submitted"][0]
     assert sec == SEC_A and form["q1"] == "q11" and form["Submit"] == "submit"
-    assert tools.mis_evaluate_all()["results"][0]["submitted"] and len(LOG["submitted"]) == 2
+    assert tools.mis_evaluate_all()["results"] == [] and len(LOG["submitted"]) == 1
 
 
 def test_cli_commands_follow_tools(site, capsys, tmp_path):  # noqa

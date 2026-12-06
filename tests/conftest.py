@@ -115,6 +115,10 @@ class Handler(BaseHTTPRequestHandler):
         }
         if u.path.startswith("/auth/sso/login/"):
             return self.reply("<html>ok</html>", "text/html")
+        if u.path == "/mis/student/te/section.do" and any(sec == SEC_A for sec, _ in LOG["submitted"]):
+            pages[u.path] = pages[u.path].replace(
+                f"""<button onclick="location='question.do?sectionId={SEC_A}'">Evaluate</button>""",
+                '<button disabled="disabled">Evaluated</button>')
         self.reply(pages[u.path], "text/html" if u.path.startswith("/mis") else "application/json") if u.path in pages else self.send_error(404)
 
 

@@ -181,6 +181,8 @@ def decode(data: bytes) -> Node | None:
     mb()  # charset
     sl = mb()
     i += sl
+    if i >= len(data):
+        raise ValueError("Missing WBXML root element.")
     page = 0
     stack: list[Node] = []
     root = None
@@ -199,22 +201,29 @@ def decode(data: bytes) -> Node | None:
                 i = j + 1
             else:
                 ln = mb()
+                if ln > len(data) - i:
+                    raise ValueError("Incomplete WBXML opaque value.")
                 v = data[i:i + ln]
                 i += ln
-            if stack:
-                cur = stack[-1]
-                if isinstance(v, str) and isinstance(cur.value, str):
-                    cur.value += v
-                else:
-                    cur.value = v
+            if not stack:
+                raise ValueError("WBXML content outside the root element.")
+            cur = stack[-1]
+            if isinstance(v, str) and isinstance(cur.value, str):
+                cur.value += v
+            else:
+                cur.value = v
         else:
             tok = b & 0x3F
             pname, tags = PAGES.get(page, (f"P{page}", {}))
             n = Node(f"{pname}:{tags.get(tok, f'T{tok:02x}')}")
             if stack:
                 stack[-1].children.append(n)
-            else:
+            elif root is None:
                 root = n
+            else:
+                raise ValueError("Multiple WBXML root elements.")
             if b & 0x40:
                 stack.append(n)
+    if stack or root is None:
+        raise ValueError("Incomplete WBXML document.")
     return root

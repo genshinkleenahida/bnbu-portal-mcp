@@ -149,21 +149,35 @@ def _evaluate(course: str | None, comment: str) -> dict:
             raise ISpaceError(f"No evaluation matches '{course}'. See mis_evaluations.")
     pending = [s for s in secs if s["status"] == "pending"]
     if course and len(pending) != 1:
+        if any(s["status"] == "unknown" for s in secs):
+            raise ISpaceError("MIS did not identify a unique evaluation for this course.")
         raise ISpaceError("Already evaluated (it cannot be refilled)." if not pending else
                           "More than one match: " + "; ".join(f"{s['course']} ({s['instructor']})" for s in pending))
     results = []
+    posted = []
     for s in pending:
         p = evaluation.build_plan(evaluation.parse_form(portal().mis_get(
             "/mis/student/te/question.do", {"sectionId": s["section_id"]})), comment)
-        if not p["problems"]:
+        result = {"course": s["course"], "submitted": False, "problems": p["problems"]}
+        results.append(result)
+        if not result["problems"]:
             portal().mis_post("/mis/student/te/submit.do", {"sectionId": s["section_id"]}, p["payload"])
-        results.append({"course": s["course"], "submitted": not p["problems"], "problems": p["problems"]})
-    return {"results": results, "still_pending": sum(s["status"] == "pending" for s in portal().mis_evaluations())}
+            posted.append((s, result))
+    current = portal().mis_evaluations()
+    for section, result in posted:
+        matches = [row for row in current if all(row[k] == section[k] for k in ("survey", "course", "instructor"))]
+        if len(matches) == 1 and matches[0]["status"] == "evaluated":
+            result["submitted"] = True
+        else:
+            result["problems"].append("MIS did not confirm completion. Check the evaluation status before retrying.")
+    return {"results": results, "still_pending": sum(s["status"] == "pending" for s in current)}
 
 
 def mis_evaluate(course: str, comment: str = "") -> dict:
     """Fill in the MIS evaluation of ONE course (name, instructor or section id) with the highest option for every rating question."""
-    return _evaluate(course, comment)
+    if not course or not course.strip():
+        raise ISpaceError("Choose a course or section id from mis_evaluations.")
+    return _evaluate(course.strip(), comment)
 
 
 def mis_evaluate_all(comment: str = "") -> dict:

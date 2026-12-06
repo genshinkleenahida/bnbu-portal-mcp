@@ -44,16 +44,16 @@ def _new_notices(c: ISpace, mark_seen: bool = True, now: float = 0, mail_from: s
         snapshots = {}
         for source in ("announcement", "label", "page", "notification", "message"):
             since = now - FIRST_RUN_DAYS * 86400
-            if source in ("notification", "message"):
+            if source in ("announcement", "notification", "message"):
                 checkpoint = notice_state.scan_since(scope, source)
                 if checkpoint is not None:
                     since = checkpoint
             items, errors = notice_source(c, source, int(since))
             # Use observed server timestamps. A fast local clock must not skip later arrivals.
             boundary = None
-            if source in ("notification", "message"):
+            if source in ("announcement", "notification", "message"):
                 boundary = max((item["ts"] for item in items), default=int(since))
-                boundary = min(boundary, int(now))
+                boundary = min(max(boundary, int(since)), int(now))
             snapshots[source] = items, errors, boundary
         return snapshots
 
@@ -64,8 +64,6 @@ def _new_notices(c: ISpace, mark_seen: bool = True, now: float = 0, mail_from: s
         for source, (items, errors, boundary) in snapshots.items():
             if errors:
                 sources[source] = {"status": "partial" if items else "error", "error": "; ".join(errors)}
-                if not items:
-                    continue
             else:
                 sources[source] = {"status": "ok"}
             try:
@@ -75,9 +73,10 @@ def _new_notices(c: ISpace, mark_seen: bool = True, now: float = 0, mail_from: s
             except (OSError, sqlite3.Error) as exc:
                 sources[source] = {"status": "error", "error": f"Could not record reminder state: {exc}"}
                 continue
-            fresh.extend(claimed)
-            first_checks.append(first)
-            sources[source]["first_run"] = first
+            if items or not errors:
+                fresh.extend(claimed)
+                first_checks.append(first)
+                sources[source]["first_run"] = first
     except (ISpaceError, OSError, sqlite3.Error) as exc:
         sources["ispace"] = {"status": "error", "error": str(exc)}
 
@@ -125,9 +124,12 @@ def mark_notices_seen(c: ISpace) -> dict:
 
 def _due_soon(c: ISpace, hours: float, now: float = 0, *, desktop: bool = False) -> tuple[list[dict], list[str]]:
     now = now or time.time()
-    scope, rows = _stable_read(c, lambda _: c.upcoming_deadlines(hours / 24 + 1))
-    items = [dict(row, key=f"{row['assignid']}:{row['due_ts']}") for row in rows
-             if 0 <= row["due_ts"] - now <= hours * 3600]
+    try:
+        scope, rows = _stable_read(c, lambda _: c.upcoming_deadlines(hours / 24 + 1))
+        items = [dict(row, key=f"{row['assignid']}:{row['due_ts']}") for row in rows
+                 if 0 <= row["due_ts"] - now <= hours * 3600]
+    except (AttributeError, KeyError, TypeError, ValueError, OverflowError):
+        raise ISpaceError("Invalid assignment deadline data from iSpace.") from None
     _, fresh = notice_state.process(scope, "due", items, now, first_days=None, desktop=desktop)
     return [{k: v for k, v in row.items() if k != "key"} for row in fresh], [scope]
 

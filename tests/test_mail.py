@@ -94,7 +94,7 @@ class FakeServer:
             self.folder_syncs += 1
             if self.folder_syncs == 1 and self.provision_keys == [] and req.headers.get("X-MS-PolicyKey") == "0" and self._want_449:
                 return httpx.Response(449)
-            return httpx.Response(200, content=encode(_folders()))
+            return httpx.Response(200, content=encode(_folders(decode(req.content).text("SyncKey"))))
         if cmd == "Sync":
             return httpx.Response(200, content=encode(self._sync(decode(req.content))))
         if cmd == "ItemOperations":
@@ -144,14 +144,15 @@ class FakeServer:
         return [r.url.params["Cmd"] for r in self.reqs]
 
 
-def _folders():
+def _folders(key):
     def add(sid, name, typ):
         return E("FolderHierarchy:Add", E("FolderHierarchy:ServerId", value=sid),
                  E("FolderHierarchy:ParentId", value="0"), E("FolderHierarchy:DisplayName", value=name),
                  E("FolderHierarchy:Type", value=str(typ)))
+    changes = [add("2", "Inbox", 2), add("5", "Sent", 5), add("4", "Deleted", 4)] if key == "0" else []
     return E("FolderHierarchy:FolderSync", E("FolderHierarchy:Status", value="1"),
              E("FolderHierarchy:SyncKey", value="fk1"),
-             E("FolderHierarchy:Changes", add("2", "Inbox", 2), add("5", "Sent", 5), add("4", "Deleted", 4)))
+             E("FolderHierarchy:Changes", E("FolderHierarchy:Count", value=str(len(changes))), *changes))
 
 
 def _provision(key):

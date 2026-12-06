@@ -120,6 +120,14 @@ def _mail_logout() -> None:
     print("Removed mail credentials from the OS keychain.")
 
 
+def _print_json(result) -> None:
+    try:
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+    except UnicodeEncodeError:
+        # A redirected Windows console can use a legacy code page. Keep the JSON round-trippable.
+        print(json.dumps(result, ensure_ascii=True, indent=2))
+
+
 def main(argv=None) -> None:
     logging.getLogger("httpx").setLevel(logging.WARNING)
     logging.getLogger("httpcore").setLevel(logging.WARNING)
@@ -148,14 +156,14 @@ def main(argv=None) -> None:
             else:
                 res = args.fn(**{k: v for k, v in vars(args).items() if k not in ("cmd", "fn", "mail_cmd")})
                 if res is not None:
-                    print(json.dumps(res, ensure_ascii=False, indent=2))
+                    _print_json(res)
         else:
             res = args.fn(**{k: v for k, v in vars(args).items() if k not in ("cmd", "fn")})
             if args.fn in (tools.new_notices, tools.mark_notices_seen):
                 for message in notices.diagnostics(res):
                     print(message, file=sys.stderr)
             if res is not None:
-                print(json.dumps(res, ensure_ascii=False, indent=2))
+                _print_json(res)
     except ISpaceError as e:
         sys.exit(f"error: {e}")
     except (EOFError, KeyboardInterrupt):

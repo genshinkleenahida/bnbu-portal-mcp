@@ -8,7 +8,7 @@ from urllib.parse import quote, urljoin
 import httpx
 
 from . import sm2
-from .client import ISpaceError, get_credentials
+from .client import ISpaceError, secure_transport, get_credentials, service_url
 
 # SSO application id, then the display-name prefix used when the id is not in the list
 APPS = {"mis": ("3bvkl8pks1ki04nirus0g", "mis_2006"), "oa": ("na3j8azrv30vamqac8yg", "portal")}
@@ -17,6 +17,12 @@ LEAVE_ID = "57"  # used if "Leave Application" is not in the service list
 
 def _text(s) -> str:
     return re.sub(r"\s+", " ", html.unescape(re.sub(r"<[^>]+>", "", str(s or "")))).strip()
+
+
+class _TableRow(list):
+    def __init__(self):
+        super().__init__()
+        self.buttons = []
 
 
 class _Tables(HTMLParser):
@@ -31,7 +37,9 @@ class _Tables(HTMLParser):
         if tag == "table":
             self._stack.append([])
         elif tag == "tr" and self._stack:
-            self._row = []
+            self._row = _TableRow()
+        elif tag == "button" and self._row is not None:
+            self._row.buttons.append(dict(attrs))
         elif tag in ("td", "th") and self._row is not None:
             self._cell = []
         elif tag == "br" and self._cell is not None:
@@ -61,22 +69,41 @@ def _options(page: str, select_pattern: str) -> list[dict]:
 
 class Portal:
     def __init__(self) -> None:
-        self.http = httpx.Client(timeout=60, follow_redirects=True, transport=httpx.HTTPTransport(retries=2))
         env = os.environ.get
-        self.url = {"sso": env("ISPACE_SSO_URL", "https://sso.bnbu.edu.cn").rstrip("/"),
-                    "mis": env("ISPACE_MIS_URL", "https://mis.bnbu.edu.cn").rstrip("/"),
-                    "oa": env("ISPACE_OA_URL", "https://portal.bnbu.edu.cn").rstrip("/")}
+        self.url = {"sso": service_url(env("ISPACE_SSO_URL", "https://sso.bnbu.edu.cn")),
+                    "mis": service_url(env("ISPACE_MIS_URL", "https://mis.bnbu.edu.cn")),
+                    "oa": service_url(env("ISPACE_OA_URL", "https://portal.bnbu.edu.cn"))}
+        self.http = httpx.Client(timeout=60, follow_redirects=True, transport=httpx.HTTPTransport(retries=2),
+                                 event_hooks={"request": [self._check_transport], "response": [self._check_redirect]})
         self.signed_in, self.ready = False, set()
+
+    @staticmethod
+    def _check_transport(request: httpx.Request) -> None:
+        if not secure_transport(request.url):
+            raise ISpaceError("The portal requested an insecure connection.")
+
+    @staticmethod
+    def _check_redirect(response: httpx.Response) -> None:
+        # Portal SSO uses cross-site GET redirects. Never replay a login or submission body at another origin.
+        if response.status_code in (307, 308) and response.request.method == "POST" and response.has_redirect_location:
+            origin = response.url
+            target = origin.join(response.headers["location"])
+            if (target.scheme, target.netloc) != (origin.scheme, origin.netloc):
+                raise ISpaceError("The portal refused to forward a form to another site.")
 
     # ---- single sign-on (the password is SM2-encrypted exactly like the web form does) ----
     def _sso_login(self) -> None:
         user, pw = get_credentials()
         try:
-            key = self.http.get(f"{self.url['sso']}/auth/flow/login/getSm2PubK").json()["data"]
+            key = self.http.get(f"{self.url['sso']}/auth/flow/login/getSm2PubK").raise_for_status().json()["data"]
+            if not isinstance(key, str) or not re.fullmatch(r"(?:04)?[0-9a-fA-F]{128}", key.strip()):
+                raise ISpaceError("BNBU single sign-on returned an invalid public key.")
             j = self.http.post(f"{self.url['sso']}/auth/pwd/tencent/login",
-                               json={"userName": user, "password": sm2.encrypt(key, pw.encode())}).json()
-        except (httpx.HTTPError, ValueError, KeyError) as e:
+                               json={"userName": user, "password": sm2.encrypt(key, pw.encode())}).raise_for_status().json()
+        except (httpx.HTTPError, TypeError, ValueError, KeyError) as e:
             raise ISpaceError(f"Could not reach BNBU single sign-on ({type(e).__name__}).") from None
+        if not isinstance(j, dict) or (j.get("data") is not None and not isinstance(j["data"], dict)):
+            raise ISpaceError("BNBU single sign-on returned an invalid login response.")
         d = j.get("data") or {}
         if not d.get("success"):
             raise ISpaceError("BNBU single sign-on failed: " + (_text(d.get("message") or j.get("message")) or "refused"))
@@ -197,10 +224,20 @@ class Portal:
         for sid, title in re.findall(r'<td id="([0-9a-f]{32})">(.*?)</td>', self.mis_get("/mis/student/te/home.do"), re.S):
             page = self.mis_get("/mis/student/te/section.do", {"evaluationId": sid})
             secs = [r for t in _Tables(page).tables for r in t if len(r) == 4 and r[0][0] == "th" and r[0][1].isdigit()]
-            for r, (attrs, _) in zip(secs, re.findall(r"<button([^>]*)>([^<]*)</button>", page)):
-                q = re.search(r"sectionId=([0-9a-f]{32})", attrs)
+            for r in secs:
+                ids = set()
+                for button in r.buttons:
+                    match = re.search(r"\bsectionId=([0-9a-f]{32})\b", button.get("onclick") or "")
+                    if match and "disabled" not in button:
+                        ids.add(match[1])
+                section_id = next(iter(ids)) if len(ids) == 1 else None
+                status = "unknown"
+                if section_id:
+                    status = "pending"
+                elif r.buttons and all("disabled" in b for b in r.buttons):
+                    status = "evaluated"
                 out.append({"survey": _text(title), "course": r[1][1], "instructor": r[2][1],
-                            "status": "pending" if q else "evaluated", "section_id": q.group(1) if q else None})
+                            "status": status, "section_id": section_id})
         return out
 
     # ---- OA portal (Weaver e-cology JSON) ----
@@ -238,8 +275,8 @@ class Portal:
         return ((j.get("tableInfo") or {}).get("main") or {}).get("fieldinfomap") or {}
 
     def leave_detail(self, request_id: str) -> dict:
-        rid = re.sub(r"\D", "", str(request_id))
-        if not rid:
+        rid = str(request_id).strip()
+        if not re.fullmatch(r"[0-9]+", rid):
             raise ISpaceError("request_id must be a number from leave_list.")
         j = self._oa("/api/workflow/reqform/loadForm", data={"requestid": rid, "iscreate": "0"})
         infos, fields = self._fields(j), {}

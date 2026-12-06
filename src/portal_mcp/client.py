@@ -1,5 +1,8 @@
 """Moodle web-service client for iSpace, plus shared helpers. Never exposes the token or password."""
+import contextlib
 import html
+import ipaddress
+import itertools
 import json
 import os
 import re
@@ -18,8 +21,54 @@ class ISpaceError(Exception):
     """A clean, token-free error message."""
 
 
+def secure_transport(url: httpx.URL) -> bool:
+    if not url.host or url.userinfo:
+        return False
+    if url.scheme == "https":
+        return True
+    if url.scheme != "http":
+        return False
+    if url.host == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(url.host).is_loopback
+    except ValueError:
+        return False
+
+
+def service_url(value: str, error_type=ISpaceError) -> str:
+    """Validate a configured service before reading or sending credentials; preserve its cache identity."""
+    try:
+        url = httpx.URL(value)
+    except (httpx.InvalidURL, ValueError):
+        raise error_type("Invalid service URL.") from None
+    if not secure_transport(url) or url.query or url.fragment:
+        raise error_type("Use an HTTPS service URL without credentials, query or fragment; HTTP is local-only.")
+    return value.rstrip("/")
+
+
+@contextlib.contextmanager
+def new_download(dest: Path, name: str):
+    """Reserve a unique file and remove this writer's unfinished output on failure."""
+    dest.mkdir(parents=True, exist_ok=True)
+    filename = Path(name)
+    for index in itertools.count():
+        target = dest / (name if index == 0 else f"{filename.stem} ({index}){filename.suffix}")
+        try:
+            stream = target.open("x+b")
+        except FileExistsError:
+            continue
+        try:
+            with stream:
+                yield target, stream
+        except BaseException:
+            target.unlink(missing_ok=True)
+            raise
+        return
+
+
 def base_url() -> str:
-    return os.environ.get("ISPACE_URL", "https://ispace.bnbu.edu.cn").rstrip("/")
+    return service_url(os.environ.get("ISPACE_URL", "https://ispace.bnbu.edu.cn"))
 
 
 def config_dir() -> Path:
@@ -49,12 +98,15 @@ KEYRING_SERVICE = "ispace-mcp"  # entries: "username" and "password"
 def get_credentials() -> tuple[str, str]:
     """ISPACE_USERNAME / ISPACE_PASSWORD first, then the OS keychain (saved by `portal-mcp login`)."""
     u, p = os.environ.get("ISPACE_USERNAME"), os.environ.get("ISPACE_PASSWORD")
-    if not (u and p):
-        try:
-            import keyring
-            u, p = (keyring.get_password(KEYRING_SERVICE, k) for k in ("username", "password"))
-        except Exception:  # no keychain backend (e.g. headless Linux), locked, ...
-            u = p = None
+    if u or p:
+        if not (u and p):
+            raise ISpaceError("Set both ISPACE_USERNAME and ISPACE_PASSWORD.")
+        return u, p
+    try:
+        import keyring
+        u, p = (keyring.get_password(KEYRING_SERVICE, k) for k in ("username", "password"))
+    except Exception:  # no keychain backend (e.g. headless Linux), locked, ...
+        u = p = None
     if not (u and p):
         raise ISpaceError("No credentials. Run `portal-mcp login`, or set ISPACE_USERNAME and ISPACE_PASSWORD.")
     return u, p
@@ -100,12 +152,19 @@ def _flatten(params: dict, prefix: str = "") -> dict:
 
 class ISpace:
     def __init__(self) -> None:
-        self.http = httpx.Client(timeout=60, follow_redirects=True)
         self.site_url = base_url()
+        self._origin = httpx.URL(self.site_url)
+        self.http = httpx.Client(timeout=60, follow_redirects=True, trust_env=self._origin.scheme == "https",
+                                 event_hooks={"request": [self._check_site]})
         self.session_generation = 0
         self.moodle_version = None
         self._token = None
         self._uid = None
+
+    def _check_site(self, request: httpx.Request) -> None:
+        url = request.url
+        if (url.scheme, url.netloc) != (self._origin.scheme, self._origin.netloc) or url.userinfo:
+            raise ISpaceError("iSpace refused a request outside the configured site.")
 
     def token(self) -> str:
         if not self._token:
@@ -115,8 +174,9 @@ class ISpace:
     def _login(self) -> str:
         user, pw = get_credentials()
         try:
-            d = self.http.post(f"{self.site_url}/login/token.php",
-                               data={"username": user, "password": pw, "service": "moodle_mobile_app"}).json()
+            response = self.http.post(f"{self.site_url}/login/token.php",
+                                      data={"username": user, "password": pw, "service": "moodle_mobile_app"})
+            d = response.raise_for_status().json()
         except (httpx.HTTPError, ValueError) as e:
             raise ISpaceError(f"Could not log in to iSpace ({type(e).__name__}).") from None
         if not isinstance(d, dict):
@@ -129,8 +189,9 @@ class ISpace:
         for retry in (True, False):
             tok = self.token()
             try:
-                d = self.http.post(f"{self.site_url}/webservice/rest/server.php", data={
-                    **_flatten(params), "wstoken": tok, "wsfunction": fn, "moodlewsrestformat": "json"}).json()
+                response = self.http.post(f"{self.site_url}/webservice/rest/server.php", data={
+                    **_flatten(params), "wstoken": tok, "wsfunction": fn, "moodlewsrestformat": "json"})
+                d = response.raise_for_status().json()
             except (httpx.HTTPError, ValueError) as e:
                 raise ISpaceError(f"{fn}: request failed ({type(e).__name__})") from None
             if isinstance(d, dict) and d.get("exception"):
@@ -206,26 +267,30 @@ class ISpace:
 
     def download_file(self, fileurl: str, dest_dir: str = "") -> dict:
         u, b = urlparse(fileurl), urlparse(self.site_url)
-        if u.scheme not in ("http", "https") or u.netloc.lower() != b.netloc.lower():
-            raise ISpaceError(f"Refusing to download: URL host must be {b.netloc}")
+        if u.scheme != b.scheme or u.netloc.lower() != b.netloc.lower():
+            raise ISpaceError("The file must use the configured iSpace site and protocol.")
         q = [(k, v) for k, v in parse_qsl(u.query, keep_blank_values=True) if k.lower() != "token"]
         url = urlunparse(u._replace(query=urlencode(q + [("token", self.token())])))
         dest = Path(dest_dir).expanduser() if dest_dir else Path.home() / "Downloads" / "ispace"
-        dest.mkdir(parents=True, exist_ok=True)
         name = re.sub(r'[\\/:*?"<>|\x00-\x1f]', "_", unquote(Path(u.path).name)).strip(" .") or "download"
-        target, i = dest / name, 1
-        while target.exists():  # never overwrite
-            target = dest / f"{Path(name).stem} ({i}){Path(name).suffix}"
-            i += 1
         try:
             with self.http.stream("GET", url) as r:
-                if r.status_code != 200 or "json" in r.headers.get("content-type", ""):  # Moodle errors come as JSON
+                if r.status_code != 200:
                     raise ISpaceError(f"Download refused by the server (HTTP {r.status_code}).")
-                with open(target, "wb") as f:
+                with new_download(dest, name) as (target, f):
                     for chunk in r.iter_bytes():
                         f.write(chunk)
-        except httpx.HTTPError as e:
-            target.unlink(missing_ok=True)
+                    # Moodle also returns small JSON error objects with HTTP 200. JSON course files are valid.
+                    if (r.headers.get("content-type", "").partition(";")[0].strip().lower() == "application/json"
+                            and not r.headers.get("content-disposition") and f.tell() <= 65536):
+                        f.seek(0)
+                        try:
+                            data = json.load(f)
+                        except (ValueError, UnicodeError):
+                            data = None
+                        if isinstance(data, dict) and "errorcode" in data and ("exception" in data or "message" in data):
+                            raise ISpaceError("iSpace returned a service error instead of the requested file.")
+        except (httpx.HTTPError, OSError) as e:
             raise ISpaceError(f"Download failed ({type(e).__name__}).") from None
         return {"path": str(target), "bytes": target.stat().st_size}
 
@@ -238,8 +303,9 @@ class ISpace:
         try:
             for p in paths:
                 with open(p, "rb") as fh:
-                    d = self.http.post(f"{self.site_url}/webservice/upload.php", files={"file_1": (p.name, fh)},
-                                       data={"token": self.token(), "filearea": "draft", "itemid": str(itemid)}).json()
+                    response = self.http.post(f"{self.site_url}/webservice/upload.php", files={"file_1": (p.name, fh)},
+                                              data={"token": self.token(), "filearea": "draft", "itemid": str(itemid)})
+                    d = response.raise_for_status().json()
                 itemid = d[0]["itemid"]
         except (httpx.HTTPError, ValueError, KeyError, IndexError, TypeError, OSError):
             raise ISpaceError("Upload failed.") from None

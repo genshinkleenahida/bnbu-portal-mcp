@@ -13,7 +13,7 @@ from email.message import EmailMessage
 from email.utils import formataddr, formatdate, getaddresses, make_msgid, parseaddr
 from pathlib import Path
 
-from ..client import fmt_time
+from ..client import fmt_time, new_download
 from .eas import (
     WINDOW_ALL,
     Eas,
@@ -242,16 +242,16 @@ def mail_list_folders(refresh: bool = False) -> dict:
 
     Mail folders (Inbox, Sent, Drafts, Deleted, and custom ones) work with the other mail tools.
     Calendar, contacts and tasks folders are listed but not readable here."""
-    c = client()
-    names = {1: "generic", 2: "inbox", 3: "drafts", 4: "deleted", 5: "sent", 6: "outbox", 8: "calendar",
-             9: "contacts", 15: "tasks", 12: "mail"}
-    out = []
-    for f in c.folders(refresh):
-        n = c.db.execute("SELECT COUNT(*) FROM messages WHERE folder=?", (f["id"],)).fetchone()[0]
-        out.append({"id": f["id"], "name": f["name"], "kind": names.get(f["type"], f"type{f['type']}"),
-                    "readable": f["type"] in (1, 2, 3, 4, 5, 6, 12), "cached_messages": n,
-                    "window": c.window_of(f["id"]) or None})
-    return {"folders": out}
+    with client().locked_account_cache() as c:
+        names = {1: "generic", 2: "inbox", 3: "drafts", 4: "deleted", 5: "sent", 6: "outbox", 8: "calendar",
+                 9: "contacts", 15: "tasks", 12: "mail"}
+        out = []
+        for f in c.folders(refresh):
+            n = c.db.execute("SELECT COUNT(*) FROM messages WHERE folder=?", (f["id"],)).fetchone()[0]
+            out.append({"id": f["id"], "name": f["name"], "kind": names.get(f["type"], f"type{f['type']}"),
+                        "readable": f["type"] in (1, 2, 3, 4, 5, 6, 12), "cached_messages": n,
+                        "window": c.window_of(f["id"]) or None})
+        return {"folders": out}
 
 
 def mail_list(folder: str = "Inbox", limit: int = 20, since: str = "", unread_only: bool = False) -> dict:
@@ -260,21 +260,21 @@ def mail_list(folder: str = "Inbox", limit: int = 20, since: str = "", unread_on
     Syncs that folder first. The default cache window is about 90 days; a folder already fully synced stays complete.
     folder is a name (Inbox, Sent, Drafts, Deleted, ...), an alias, or an id. since is '2026-12-01',
     '2026-12-01 08:00' (UTC+8), or '3d' / '12h' / '2w'. Use mail_read with the returned id for the full text."""
-    c = client()
-    f = c.resolve_folder(folder)
-    c.sync_folder(f["id"])
-    q, args = "SELECT * FROM messages WHERE folder=?", [f["id"]]
-    s = parse_since(since)
-    if s:
-        q += " AND date_utc >= ?"
-        args.append(s)
-    if unread_only:
-        q += " AND is_read=0"
-    q += " ORDER BY date_utc DESC LIMIT ?"
-    args.append(max(1, min(int(limit), 200)))
-    rows = c.db.execute(q, args).fetchall()
-    return {"emails": [_row(r, {f["id"]: f["name"]}) for r in rows], "folder": f["name"],
-            "coverage": _coverage({c.window_of(f["id"])})}
+    with client().locked_account_cache() as c:
+        f = c.resolve_folder(folder)
+        c.sync_folder(f["id"])
+        q, args = "SELECT * FROM messages WHERE folder=?", [f["id"]]
+        s = parse_since(since)
+        if s:
+            q += " AND date_utc >= ?"
+            args.append(s)
+        if unread_only:
+            q += " AND is_read=0"
+        q += " ORDER BY date_utc DESC LIMIT ?"
+        args.append(max(1, min(int(limit), 200)))
+        rows = c.db.execute(q, args).fetchall()
+        return {"emails": [_row(r, {f["id"]: f["name"]}) for r in rows], "folder": f["name"],
+                "coverage": _coverage({c.window_of(f["id"])})}
 
 
 def mail_search(query: str, folder: str = "all", limit: int = 20, since: str = "") -> dict:
@@ -283,35 +283,35 @@ def mail_search(query: str, folder: str = "all", limit: int = 20, since: str = "
     Matches sender, recipients, subject, or the first 20,000 characters of the body. folder is a name, an id, or
     'all' (every mail folder except Deleted). The server has no Search command, so this only sees the local cache,
     which is updated first. coverage says whether that is about 90 days or the whole folder."""
-    c = client()
-    terms = [a or b for a, b in re.findall(r'"([^"]+)"|(\S+)', query or "")]
-    if not terms:
-        raise MailError("Empty query.")
-    if folder.strip().lower() == "all":
-        folders = [f for f in c.mail_folders() if f["type"] != 4]
-    else:
-        folders = [c.resolve_folder(folder)]
-    if not folders:
-        return {"emails": [], "coverage": _coverage(set()), "query": query}
-    names = {f["id"]: f["name"] for f in folders}
-    for f in folders:
-        c.sync_folder(f["id"])
-    marks = ",".join("?" * len(folders))
-    q, args = f"SELECT * FROM messages WHERE folder IN ({marks})", [f["id"] for f in folders]
-    s = parse_since(since)
-    if s:
-        q += " AND date_utc >= ?"
-        args.append(s)
-    for t in terms:
-        like = "%" + t.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
-        q += (" AND (subject LIKE ? ESCAPE '\\' OR sender LIKE ? ESCAPE '\\' OR recipients LIKE ? ESCAPE '\\' "
-              "OR cc LIKE ? ESCAPE '\\' OR body LIKE ? ESCAPE '\\')")
-        args += [like] * 5
-    q += " ORDER BY date_utc DESC LIMIT ?"
-    args.append(max(1, min(int(limit), 100)))
-    rows = c.db.execute(q, args).fetchall()
-    return {"emails": [_row(r, names, _snippet_around(r[10], terms)) for r in rows], "query": query,
-            "coverage": _coverage({c.window_of(f["id"]) for f in folders})}
+    with client().locked_account_cache() as c:
+        terms = [a or b for a, b in re.findall(r'"([^"]+)"|(\S+)', query or "")]
+        if not terms:
+            raise MailError("Empty query.")
+        if folder.strip().lower() == "all":
+            folders = [f for f in c.mail_folders() if f["type"] != 4]
+        else:
+            folders = [c.resolve_folder(folder)]
+        if not folders:
+            return {"emails": [], "coverage": _coverage(set()), "query": query}
+        names = {f["id"]: f["name"] for f in folders}
+        for f in folders:
+            c.sync_folder(f["id"])
+        marks = ",".join("?" * len(folders))
+        q, args = f"SELECT * FROM messages WHERE folder IN ({marks})", [f["id"] for f in folders]
+        s = parse_since(since)
+        if s:
+            q += " AND date_utc >= ?"
+            args.append(s)
+        for t in terms:
+            like = "%" + t.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
+            q += (" AND (subject LIKE ? ESCAPE '\\' OR sender LIKE ? ESCAPE '\\' OR recipients LIKE ? ESCAPE '\\' "
+                  "OR cc LIKE ? ESCAPE '\\' OR body LIKE ? ESCAPE '\\')")
+            args += [like] * 5
+        q += " ORDER BY date_utc DESC LIMIT ?"
+        args.append(max(1, min(int(limit), 100)))
+        rows = c.db.execute(q, args).fetchall()
+        return {"emails": [_row(r, names, _snippet_around(r[10], terms)) for r in rows], "query": query,
+                "coverage": _coverage({c.window_of(f["id"]) for f in folders})}
 
 
 def mail_read(id: str, max_chars: int = 30000) -> dict:
@@ -338,6 +338,8 @@ def mail_download_attachment(id: str, name: str, dest_dir: str = "") -> dict:
     dest_dir defaults to ~/Downloads/portal-mcp-mail. Returns the saved path and size. Existing files are not overwritten."""
     c = client()
     fid, sid = split_id(id)
+    if not name.strip():
+        raise MailError("Choose an attachment name from mail_read.")
     msg = parse_mime(c.fetch_mime(fid, sid))
     atts = attachments_of(msg)
     hit = [a for a in atts if a["name"].lower() == name.lower()] or [a for a in atts if name.lower() in a["name"].lower()]
@@ -348,13 +350,11 @@ def mail_download_attachment(id: str, name: str, dest_dir: str = "") -> dict:
     part = a["_part"]
     data = attachment_bytes(part)
     dest = Path(dest_dir).expanduser() if dest_dir else Path.home() / "Downloads" / "portal-mcp-mail"
-    dest.mkdir(parents=True, exist_ok=True)
-    safe = safe_filename(a["name"])
-    path, n = dest / safe, 1
-    while path.exists():
-        path = dest / f"{Path(safe).stem} ({n}){Path(safe).suffix}"
-        n += 1
-    path.write_bytes(data)
+    try:
+        with new_download(dest, safe_filename(a["name"])) as (path, stream):
+            stream.write(data)
+    except OSError as exc:
+        raise MailError(f"Could not save attachment ({type(exc).__name__}).") from None
     return {"saved_to": str(path.resolve()), "bytes": len(data), "content_type": a["content_type"]}
 
 
@@ -432,47 +432,47 @@ def mail_send(to: list[str] | str | None = None, subject: str = "", body: str = 
     comma-separated string). reply_to_id (from mail_list or mail_search) threads the reply: In-Reply-To, References,
     a Re: subject, and the original text quoted under the body; if to is empty the reply goes to the original sender.
     attachments are local file paths."""
-    c = client()
-    to_l, cc_l, bcc_l = _addrs(to), _addrs(cc), _addrs(bcc)
-    irt = refs = None
-    if reply_to_id:
-        fid, sid = split_id(reply_to_id)
-        orig = parse_mime(c.fetch_mime(fid, sid))
-        irt = str(orig["Message-ID"] or "").strip() or None
-        refs = " ".join(str(orig["References"] or "").split()) or None
-        if not to_l:
-            to_l = _addrs(str(orig["Reply-To"] or orig["From"] or ""))
-        if not re.match(r"(?i)\s*(re|回复|答复)\s*[:：]", subject or ""):
-            subject = "Re: " + (subject or str(orig["Subject"] or ""))
-        when = ""
-        try:
-            dt = getattr(orig["Date"], "datetime", None)
-            if dt is not None:
-                when = dt.astimezone(UTC8).strftime("%Y-%m-%d %H:%M")
-        except (TypeError, ValueError, OverflowError, AttributeError):
+    with client().locked_account_cache() as c:
+        to_l, cc_l, bcc_l = _addrs(to), _addrs(cc), _addrs(bcc)
+        irt = refs = None
+        if reply_to_id:
+            fid, sid = split_id(reply_to_id)
+            orig = parse_mime(c.fetch_mime(fid, sid))
+            irt = str(orig["Message-ID"] or "").strip() or None
+            refs = " ".join(str(orig["References"] or "").split()) or None
+            if not to_l:
+                to_l = _addrs(str(orig["Reply-To"] or orig["From"] or ""))
+            if not re.match(r"(?i)\s*(re|回复|答复)\s*[:：]", subject or ""):
+                subject = "Re: " + (subject or str(orig["Subject"] or ""))
             when = ""
-        quoted = "\n".join("> " + ln for ln in plain_body(orig).splitlines()[:200])
-        body = f"{body}\n\nOn {when} (UTC+8), {orig['From']} wrote:\n{quoted}\n"
-    if not to_l:
-        raise MailError("No recipients.")
-    msg = build_message(c.user, to_l, cc_l, bcc_l, subject, body, attachments, irt, refs)
-    mime = msg.as_bytes()
-    files = []
-    for p in attachments or []:
-        path = Path(p).expanduser()
-        files.append({"name": path.name, "bytes": path.stat().st_size})
-    preview = {"from": c.user, "to": to_l, "cc": cc_l, "bcc": bcc_l, "subject": subject, "body": body,
-               "attachments": files, "threading": {"in_reply_to": str(msg["In-Reply-To"] or ""),
-                                                   "references": str(msg["References"] or "")},
-               "save_in_sent": True, "mime_bytes": len(mime)}
-    if reply_to_id:
-        preview["reply_to_id"] = reply_to_id
-    if not _confirmed(confirm):
-        return {"sent": False, "confirm_required": True, "preview": preview,
-                "note": "Not sent. Show this preview to the user. Send only after they approve, by calling "
-                        "mail_send again with the same arguments and confirm=true."}
-    c.send_mime(mime)
-    return {"sent": True, "preview": preview, "note": "Sent."}
+            try:
+                dt = getattr(orig["Date"], "datetime", None)
+                if dt is not None:
+                    when = dt.astimezone(UTC8).strftime("%Y-%m-%d %H:%M")
+            except (TypeError, ValueError, OverflowError, AttributeError):
+                when = ""
+            quoted = "\n".join("> " + ln for ln in plain_body(orig).splitlines()[:200])
+            body = f"{body}\n\nOn {when} (UTC+8), {orig['From']} wrote:\n{quoted}\n"
+        if not to_l:
+            raise MailError("No recipients.")
+        msg = build_message(c.user, to_l, cc_l, bcc_l, subject, body, attachments, irt, refs)
+        mime = msg.as_bytes()
+        files = []
+        for p in attachments or []:
+            path = Path(p).expanduser()
+            files.append({"name": path.name, "bytes": path.stat().st_size})
+        preview = {"from": c.user, "to": to_l, "cc": cc_l, "bcc": bcc_l, "subject": subject, "body": body,
+                   "attachments": files, "threading": {"in_reply_to": str(msg["In-Reply-To"] or ""),
+                                                       "references": str(msg["References"] or "")},
+                   "save_in_sent": True, "mime_bytes": len(mime)}
+        if reply_to_id:
+            preview["reply_to_id"] = reply_to_id
+        if not _confirmed(confirm):
+            return {"sent": False, "confirm_required": True, "preview": preview,
+                    "note": "Not sent. Show this preview to the user. Send only after they approve, by calling "
+                            "mail_send again with the same arguments and confirm=true."}
+        c.send_mime(mime)
+        return {"sent": True, "preview": preview, "note": "Sent."}
 
 
 def mail_sync(full: bool = False) -> dict:
