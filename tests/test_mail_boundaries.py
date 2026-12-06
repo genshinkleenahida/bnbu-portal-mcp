@@ -1,11 +1,14 @@
 """Account ownership, local cache permissions and mail response handling."""
 import os
 import stat
+from concurrent.futures import ThreadPoolExecutor
+from threading import Event
 
 import httpx
 import pytest
 
 from portal_mcp.mail import tools as mail
+from portal_mcp.mail import eas
 from portal_mcp.mail.eas import Eas, MailError
 from portal_mcp.mail.wbxml import E, encode
 
@@ -20,6 +23,34 @@ def offline(req):
 def mailbox(directory, address="a@example.test", handler=offline):
     return Eas(address, "fixture-password", host=HOST, directory=directory,
                transport=httpx.MockTransport(handler))
+
+
+def test_contending_cache_client_waits_for_current_operation(tmp_path, monkeypatch):
+    first = mailbox(tmp_path)
+    second = mailbox(tmp_path)
+    # Existing Windows releases wrote a byte in this file. Upgrade in place.
+    (tmp_path / "sync.lock").write_bytes(b"\0")
+    attempting, finished = Event(), Event()
+    lock_file = eas._lock_file
+
+    def wait_for_lock(handle):
+        attempting.set()
+        lock_file(handle)
+
+    def read_owner():
+        try:
+            with second.locked_account_cache():
+                return second._meta("account")
+        finally:
+            finished.set()
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        with first.locked_account_cache():
+            monkeypatch.setattr(eas, "_lock_file", wait_for_lock)
+            pending = pool.submit(read_owner)
+            assert attempting.wait(5)
+            assert not finished.wait(0.2)
+        assert pending.result(timeout=10).startswith("a@example.test\n")
 
 
 @pytest.mark.parametrize(("operation", "args", "kwargs"), [

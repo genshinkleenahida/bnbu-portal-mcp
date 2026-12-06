@@ -128,11 +128,7 @@ CREATE INDEX IF NOT EXISTS msg_date ON messages(folder, date_utc);
 def _lock_file(fh) -> None:
     if sys.platform == "win32":
         import msvcrt
-        fh.seek(0)
-        if fh.read(1) != b"\0":
-            fh.seek(0)
-            fh.write(b"\0")
-            fh.flush()
+        # A byte range may extend past EOF. Reading it first fails while another handle holds the lock.
         fh.seek(0)
         msvcrt.locking(fh.fileno(), msvcrt.LK_LOCK, 1)
     else:
