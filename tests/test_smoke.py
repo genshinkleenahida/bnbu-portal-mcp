@@ -5,7 +5,7 @@ import pytest
 from portal_mcp import cli, client, evaluation, notices, sm2, tools
 from portal_mcp.client import ISpaceError
 from portal_mcp.server import build
-from conftest import EVAL, LOG, NOW, PUB_HEX, PW, SEC_A, TOKEN, decrypt, question
+from conftest import EVAL, LOG, NOW, PUB_HEX, PW, SEC_A, SESSKEY, STATE, TOKEN, decrypt, question
 
 
 def test_sm2_roundtrip_and_sm3_vector():
@@ -21,9 +21,12 @@ def test_html_to_text_and_time():
 def test_courses_assignments_and_token_never_leaks(site):
     assert tools.list_courses()[0]["fullname"] == "Course One"
     assert tools.list_assignments()[0]["name"] == "Essay"
+    assert STATE["logged_in"] and LOG["calls"] == []  # web session, not the mobile webservice
+    info = tools.site_info()
+    assert info["fullname"] == "Test Student" and info["auth"] == "web"
     with pytest.raises(ISpaceError) as e:
         tools.client().call("no_such_function")
-    assert TOKEN not in str(e.value) and PW not in str(e.value)
+    assert TOKEN not in str(e.value) and PW not in str(e.value) and SESSKEY not in str(e.value)
 
 
 def test_bad_password_message_has_no_secret(site, monkeypatch):
@@ -67,17 +70,17 @@ def test_write_tools_save_and_submit(site, tmp_path):
     assert params["file_paths"]["type"] == "array" and params["file_paths"]["items"]["type"] == "string"
     assert "confirm" not in params and "file_path" not in params
     assert tools.submit_for_grading(99)["submitted"]
-    assert LOG["saved"] == [{"fn": "mod_assign_submit_for_grading", "itemid": None}]
+    assert LOG["saved"] == [{"fn": "web_submit_for_grading", "itemid": None}]
     a, b = tmp_path / "a.txt", tmp_path / "b.pdf"
     a.write_text("x")
     b.write_bytes(b"y")
     LOG["saved"].clear()
+    LOG["uploads"].clear()
     res = tools.upload_and_save_submission(99, [str(a), str(b)])
     assert res["saved"] and res["files"] == ["a.txt", "b.pdf"]
     assert [u["files"] for u in LOG["uploads"]] == [["a.txt"], ["b.pdf"]]
     assert {u["itemid"] for u in LOG["uploads"]} == {LOG["uploads"][0]["itemid"]}
-    assert LOG["uploads"][0]["asked"] == "0" and LOG["uploads"][1]["asked"] == LOG["uploads"][0]["itemid"]
-    assert LOG["saved"] == [{"fn": "mod_assign_save_submission", "itemid": LOG["uploads"][0]["itemid"]}]
+    assert LOG["saved"] == [{"fn": "web_save_submission", "itemid": LOG["uploads"][0]["itemid"]}]
     uploaded = len(LOG["uploads"])
     with pytest.raises(ISpaceError):
         tools.upload_and_save_submission(99, [str(a), str(tmp_path / "missing")])
@@ -94,17 +97,40 @@ def test_mis_evaluations_list_and_closed_is_empty(site):
 def test_evaluation_picks_best_by_label_not_by_position():
     form = evaluation.parse_form(question(SEC_A))
     plan = evaluation.build_plan(form)
-    assert list(plan["answers"].values()) == ["Strongly Agree", "Very good"] and not plan["problems"]
+    assert plan["answers"]["Teaching is good"] == "Strongly Agree"
+    assert plan["answers"]["Overall"] == "Very good"
+    assert plan["answers"]["Before taking this course, my interest in it was:"] == "Very strong"
+    assert plan["answers"]["Please estimate the percentage of classes you attended for this course:"] == "76-100%"
+    assert plan["answers"]["The main medium of instruction used in the lectures is:"] is None
+    assert plan["problems"] == ["Cannot rank the options of: The main medium of instruction used in the lectures is:"]
+    filled = evaluation.build_plan(form, answers={"medium of instruction": "English"})
+    assert filled["answers"]["The main medium of instruction used in the lectures is:"] == "English" and not filled["problems"]
+    assert evaluation.build_plan(form, answers={"medium of instruction": "Putonghua"})["answers"][
+        "The main medium of instruction used in the lectures is:"] == "Putonghua"
+    assert evaluation.build_plan(form, answers={"medium of instruction": "Latin"})["problems"]
     odd = {"questions": [{"name": "q", "text": "How?", "options": [{"value": "1", "label": "Never"}]}], "texts": []}
     assert evaluation.build_plan(odd)["problems"] and evaluation.build_plan({"questions": [], "texts": []})["problems"]
 
 
 def test_evaluate_submits(site):
-    res = tools.mis_evaluate("Compilers")
+    blocked = tools.mis_evaluate("Compilers")
+    assert not blocked["results"][0]["submitted"] and LOG["submitted"] == []
+    res = tools.mis_evaluate("Compilers", answers={"medium of instruction": "English"})
     assert res["results"][0]["submitted"] and res["still_pending"] == 1
     sec, form = LOG["submitted"][0]
-    assert sec == SEC_A and form["q1"] == "q11" and form["Submit"] == "submit"
-    assert tools.mis_evaluate_all()["results"][0]["submitted"] and len(LOG["submitted"]) == 2
+    assert sec == SEC_A and form["q1"] == "q11" and form["q3"] == "q35" and form["q4"] == "q44" and form["q5"] == "q54"
+    assert form["Submit"] == "submit"
+    assert tools.mis_evaluate_all(answers={"medium of instruction": "English"})["results"][0]["submitted"] and len(LOG["submitted"]) == 2
+
+
+def test_ispace_token_keeps_webservice_path(site, monkeypatch):
+    monkeypatch.setenv("ISPACE_TOKEN", TOKEN)
+    from portal_mcp import tools as toolmod
+    toolmod._client = None
+    assert tools.submit_for_grading(99)["submitted"]
+    assert LOG["saved"] == [{"fn": "mod_assign_submit_for_grading", "itemid": None}]
+    assert tools.site_info()["auth"] == "token"
+    assert STATE["logged_in"] is False
 
 
 def test_cli_commands_follow_tools(site, capsys, tmp_path):  # noqa
@@ -119,6 +145,8 @@ def test_cli_commands_follow_tools(site, capsys, tmp_path):  # noqa
     b.write_text("y")
     cli.main(["upload-and-save-submission", "99", str(a), str(b)])
     assert json.loads(capsys.readouterr().out)["files"] == ["a.txt", "b.docx"]
+    cli.main(["mis-evaluate", "Compilers", "--answers", '{"medium of instruction": "English"}'])
+    assert json.loads(capsys.readouterr().out)["results"][0]["submitted"]
 
 
 def test_credentials_env_first_then_keychain_login_logout(site, monkeypatch, capsys):

@@ -7,6 +7,14 @@ from .client import ISpace, ISpaceError, fmt_time, html_to_text
 EXAM = (r"\bexam|\bmid-?terms?\b|\bfinals?\b|\bquiz|\btests?\b|\bassessment|"
         r"考试|考場|考场|期中|期末|测验|測驗|小测|开卷|闭卷|考核|补考|重考")
 
+# The AJAX service rejects mobile-only functions with these codes. A real outage uses another code
+# and must stay an error so reminder state is not advanced from a partial read.
+_AJAX_MISSING = {"accessexception", "servicenotavailable"}
+
+
+def _ajax_method_missing(exc: ISpaceError) -> bool:
+    return getattr(exc, "errorcode", "") in _AJAX_MISSING
+
 
 def _names(c: ISpace, courseids) -> dict:
     names = {x["id"]: x["fullname"] for x in c.courses()}
@@ -19,11 +27,38 @@ def _warnings(response, errors, where):
             errors.append(f"{where}: {w.get('message') or w.get('warningcode') or 'incomplete result'}")
 
 
+def _announcements_from_pages(c: ISpace, names: dict, per_forum: int, max_chars: int) -> list[dict]:
+    """Forum HTML used when mod_forum_* is not on the AJAX service (web session, no mobile token)."""
+    posts = []
+    for cid, cname in names.items():
+        try:
+            state = c._course_state(cid)
+        except ISpaceError:
+            continue
+        for cm in state.get("cm") or []:
+            if cm.get("module") != "forum" or not cm.get("uservisible", True):
+                continue
+            try:
+                posts.extend(c.forum_posts(int(cm["id"]), cname, max_chars)[:per_forum])
+            except ISpaceError:
+                continue
+    return sorted(posts, key=lambda x: x["ts"], reverse=True)
+
+
 def announcements(c: ISpace, courseids=None, per_forum: int = 20, max_chars: int = 2000,
                   *, _errors=None) -> list[dict]:
     """Forum posts (announcements included) of the courses, newest first, as plain text."""
     names, posts = _names(c, courseids), []
-    for f in c.call("mod_forum_get_forums_by_courses", courseids=list(names)):
+    try:
+        forums = c.call("mod_forum_get_forums_by_courses", courseids=list(names))
+    except ISpaceError as e:
+        web = _announcements_from_pages(c, names, per_forum, max_chars) if _ajax_method_missing(e) else []
+        if web:
+            return web
+        if _errors is not None:
+            _errors.append(f"forums: {e}")
+        return []
+    for f in forums:
         try:
             result = c.call("mod_forum_get_forum_discussions", forumid=f["id"], perpage=per_forum)
         except ISpaceError as e:
@@ -53,9 +88,34 @@ def announcements(c: ISpace, courseids=None, per_forum: int = 20, max_chars: int
     return sorted(posts, key=lambda x: x["ts"], reverse=True)
 
 
+def _modules_from_pages(c: ISpace, names: dict, kind: str, max_chars: int) -> list[dict]:
+    rows = []
+    for cid, cname in names.items():
+        try:
+            if kind == "label":
+                rows.extend(c.label_texts(cid, cname, max_chars))
+            elif kind == "page":
+                state = c._course_state(cid)
+                for cm in state.get("cm") or []:
+                    if cm.get("module") != "page" or not cm.get("uservisible", True):
+                        continue
+                    row = c.page_text(int(cm["id"]), cname, cm.get("name") or "", max_chars)
+                    if row:
+                        rows.append(row)
+        except ISpaceError:
+            continue
+    return rows
+
+
 def _module_text(c, names, kind, max_chars, errors=None):
     key = kind + "s"
-    response = c.call(f"mod_{kind}_get_{key}_by_courses", courseids=list(names))
+    try:
+        response = c.call(f"mod_{kind}_get_{key}_by_courses", courseids=list(names))
+    except ISpaceError as e:
+        web = _modules_from_pages(c, names, kind, max_chars) if _ajax_method_missing(e) else []
+        if web:
+            return web
+        raise
     _warnings(response, errors, kind)
     rows = []
     for x in response[key]:
@@ -108,8 +168,12 @@ def notifications(c: ISpace, limit: int = 20, kind: str = "notifications", max_c
     Nothing is marked as read."""
     out = []
     for read in (0, 1):
-        for m in c.call("core_message_get_messages", useridto=c.userid(), useridfrom=0, type=kind, read=read,
-                        newestfirst=1, limitnum=limit)["messages"]:
+        try:
+            data = c.call("core_message_get_messages", useridto=c.userid(), useridfrom=0, type=kind, read=read,
+                          newestfirst=1, limitnum=limit)
+        except ISpaceError:
+            continue
+        for m in (data or {}).get("messages") or []:
             out.append(_message_row(m, read, max_chars))
     return sorted(out, key=lambda x: x["ts"], reverse=True)[:limit]
 

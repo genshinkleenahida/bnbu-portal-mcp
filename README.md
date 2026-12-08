@@ -19,7 +19,15 @@
 - **学校邮箱**：读取北师港浸大腾讯企业邮（文件夹、列表、搜索、读信、附件、发信）。走 Exchange ActiveSync（HTTPS），不走常被封的 IMAP/SMTP。搜索在本机缓存里进行。发信可用，但必须先给出预览，确认后才会真正发出
 - **教学评估（MIS）**：查看待评估的课程（只读；没有开放时就是空列表）
 - **提交作业**：一次上传一个或多个文件，存成同一份草稿，然后提交评分。例如 `portal-mcp upload-and-save-submission 123 a.pdf b.docx`（MCP 参数：`assignid`、`file_paths`）
-- **填写教学评估**：对待评估课程的每道评分题选最高档（评语默认留空）并提交
+- **填写教学评估**：对待评估课程的每道评分题选最高档（评语默认留空）并提交。兴趣、出勤这类评分题会自动选最高档。非评分题（如授课语言）用 `answers` 指定选项，例如 `{"medium of instruction": "English"}`
+
+## 认证方式
+
+iSpace 的 Moodle **手机端 web service（moodle_mobile_app）关闭后**，本工具默认用网页表单登录（`/login/index.php`）拿到 `MoodleSession` 和 `sesskey`，再走 Moodle 网页 AJAX（`/lib/ajax/service.php`）和页面接口。
+
+若环境变量 `ISPACE_TOKEN` 仍可用，则走原来的 webservice REST。BNBU SSO、MIS、评教和学校邮箱逻辑不变。
+
+作业的 `assignid` 在网页模式下是课程模块 id（`mod/assign/view.php?id=` 里的那个），与旧 mobile API 的 assignment 表 id 可能不同。
 
 ## 安装
 
@@ -92,7 +100,15 @@ Lets AI assistants (Claude, Cursor, Codex, etc.) read your courses, materials an
 - **School mail**: read BNBU Tencent Enterprise Mail (folders, list, search, read, attachments, send). Transport is Exchange ActiveSync over HTTPS, not IMAP/SMTP. Search runs on a local cache. Sending is available, but only after a preview and an explicit confirmation
 - **Teaching evaluation (MIS)**: lists the courses waiting to be evaluated (read-only; an empty list just means none is listed right now)
 - **Submitting**: upload one or more files into the same draft, then submit for grading. Example: `portal-mcp upload-and-save-submission 123 a.pdf b.docx` (MCP arguments: `assignid`, `file_paths`)
-- **Filling in evaluations**: submits the highest option for every rating question (comment left empty)
+- **Filling in evaluations**: submits the highest option for every rating question (comment left empty). Interest and attendance are rating scales and take the highest option. Non-rating questions (for example medium of instruction) are set with `answers`, such as `{"medium of instruction": "English"}`
+
+### Auth
+
+After Moodle's **moodle_mobile_app** service is disabled, this tool signs in through the normal web login form (`/login/index.php`), keeps the `MoodleSession` cookie and `sesskey`, and uses Moodle's web AJAX (`/lib/ajax/service.php`) plus HTML pages.
+
+If `ISPACE_TOKEN` is set, the old webservice REST path is used. BNBU SSO, MIS, teaching evaluation, and school mail are unchanged.
+
+In web mode, assignment `assignid` is the course-module id (`view.php?id=`), which may differ from the old mobile API's assignment-table id.
 
 ### Install
 

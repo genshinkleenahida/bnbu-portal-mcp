@@ -141,7 +141,7 @@ def submit_for_grading(assignid: int) -> dict:
     return client().submit_for_grading(assignid)
 
 
-def _evaluate(course: str | None, comment: str) -> dict:
+def _evaluate(course: str | None, comment: str, answers: dict | None = None) -> dict:
     secs = portal().mis_evaluations()
     if course:
         secs = [s for s in secs if course == s["section_id"] or course.lower() in f"{s['course']} {s['instructor']}".lower()]
@@ -154,21 +154,21 @@ def _evaluate(course: str | None, comment: str) -> dict:
     results = []
     for s in pending:
         p = evaluation.build_plan(evaluation.parse_form(portal().mis_get(
-            "/mis/student/te/question.do", {"sectionId": s["section_id"]})), comment)
+            "/mis/student/te/question.do", {"sectionId": s["section_id"]})), comment, answers)
         if not p["problems"]:
             portal().mis_post("/mis/student/te/submit.do", {"sectionId": s["section_id"]}, p["payload"])
         results.append({"course": s["course"], "submitted": not p["problems"], "problems": p["problems"]})
     return {"results": results, "still_pending": sum(s["status"] == "pending" for s in portal().mis_evaluations())}
 
 
-def mis_evaluate(course: str, comment: str = "") -> dict:
-    """Fill in the MIS evaluation of ONE course (name, instructor or section id) with the highest option for every rating question."""
-    return _evaluate(course, comment)
+def mis_evaluate(course: str, comment: str = "", answers: dict | None = None) -> dict:
+    """Fill in the MIS evaluation of ONE course (name, instructor or section id) with the highest option for every rating question. Optional `answers` maps a question (full text or a unique substring) to an option label, for questions that are not rating scales (e.g. {"medium of instruction": "English"}). Interest and attendance are rating scales and are filled with the highest option."""
+    return _evaluate(course, comment, answers)
 
 
-def mis_evaluate_all(comment: str = "") -> dict:
+def mis_evaluate_all(comment: str = "", answers: dict | None = None) -> dict:
     """Fill in every pending MIS evaluation the same way as mis_evaluate."""
-    return _evaluate(None, comment)
+    return _evaluate(None, comment, answers)
 
 
 READ = [site_info, list_courses, course_contents, list_assignments, submission_status, upcoming_deadlines,

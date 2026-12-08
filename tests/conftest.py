@@ -1,4 +1,9 @@
-"""One local mock server standing in for iSpace (Moodle), BNBU SSO and MIS. No network, no real accounts."""
+"""One local mock server standing in for iSpace (Moodle), BNBU SSO and MIS. No network, no real accounts.
+
+The default client signs in through the web form and calls AJAX. AJAX methods that the current
+notice tests already describe are forwarded to moodle(), with the same form-string parameters the
+webservice path uses, so patches of moodle() keep working. ISPACE_TOKEN still hits /webservice/rest.
+"""
 import json
 import re
 import secrets
@@ -11,12 +16,13 @@ import pytest
 
 from portal_mcp import sm2
 
-PW, TOKEN, NOW = "pw-secret-xyz", "tok_good_123456", int(time.time())
+PW, TOKEN, SESSKEY, NOW = "pw-secret-xyz", "tok_good_123456", "sess_test_abc", int(time.time())
 PRIV = secrets.randbelow(sm2.N - 1) + 1
 PUB = sm2._mul(PRIV, sm2.G)
 PUB_HEX = PUB[0].to_bytes(32, "big").hex() + PUB[1].to_bytes(32, "big").hex()
 SEC_A, SEC_B = "a" * 32, "b" * 32
-LOG = {"calls": [], "submitted": [], "saved": [], "uploads": [], "next_itemid": 1}  # reset per test
+LOG = {"calls": [], "submitted": [], "saved": [], "uploads": [], "ajax": [], "next_itemid": 1}
+STATE = {"logged_in": False, "draft_itemid": 9001, "assign_status": "No submissions have been made yet"}
 
 
 def decrypt(h: str) -> str:
@@ -52,30 +58,155 @@ def moodle(fn: str, p: dict):
     return ws.get(fn, {"exception": "x", "errorcode": "accessexception", "message": "no such fn"})
 
 
+def form_args(args: dict) -> dict:
+    """JSON AJAX args → the flat strings Moodle's webservice form (and moodle() patches) use."""
+    out = {}
+
+    def put(key, value):
+        if isinstance(value, dict):
+            for k, v in value.items():
+                put(f"{key}[{k}]", v)
+        elif isinstance(value, (list, tuple)):
+            for i, v in enumerate(value):
+                put(f"{key}[{i}]", v)
+        else:
+            if isinstance(value, bool):
+                value = int(value)
+            out[key] = str(value)
+
+    for k, v in (args or {}).items():
+        put(str(k), v)
+    return out
+
+
+def ajax(method: str, args: dict):
+    LOG["ajax"].append(method)
+    if method == "core_course_get_enrolled_courses_by_timeline_classification":
+        return {"courses": [{"id": 11, "shortname": "C1", "fullname": "Course One", "progress": 1}]}
+    if method == "core_courseformat_get_state":
+        return json.dumps({
+            "course": {"id": "11", "numsections": 1, "sectionlist": ["1"]},
+            "section": [{"id": "1", "section": 0, "number": 0, "title": "General", "cmlist": ["50", "99", "70"],
+                         "visible": True}],
+            "cm": [
+                {"id": "50", "name": "Announcements", "module": "forum", "uservisible": True,
+                 "url": "http://COURSE/mod/forum/view.php?id=50"},
+                {"id": "99", "name": "Essay", "module": "assign", "uservisible": True,
+                 "url": "http://COURSE/mod/assign/view.php?id=99"},
+                {"id": "70", "name": "Final", "module": "label", "uservisible": True, "url": "",
+                 "timemodified": NOW - 7200},
+            ],
+        })
+    if method == "core_calendar_get_action_events_by_timesort":
+        return {"events": [{
+            "id": 1, "name": "Essay is due", "eventtype": "due", "modulename": "assign", "instance": 99,
+            "timestart": 2_000_000_000, "timesort": 2_000_000_000, "component": "mod_assign",
+            "url": "http://COURSE/mod/assign/view.php?id=99",
+            "action": {"name": "Add submission", "url": "http://COURSE/mod/assign/view.php?id=99&action=editsubmission",
+                       "actionable": True},
+            "course": {"id": 11, "fullname": "Course One"},
+        }]}
+    if method == "core_user_get_users_by_field":
+        return [{"id": 7, "fullname": "Test Student", "username": "u1"}]
+    if method == "tool_mobile_get_public_config":
+        return {"sitename": "S", "version": "4.4"}
+    return moodle(method, form_args(args))
+
+
 def question(sec):
     radios = lambda n, labs: "".join(f'<label><input type="radio" name="{n}" value="{n}{len(labs) - i}">{l}</label>'
                                      for i, l in enumerate(labs))
     return ('<div class="te_info_title_a">Course/Section : Compilers (Dr. X)</div>'
             '<div class="te_part_title">Teaching is good</div>' + radios("q1", ["Strongly Disagree", "Neutral", "Strongly Agree"]) +
             '<div class="te_part_title">Overall</div>' + radios("q2", ["Poor", "Good", "Very good"]) +
+            '<div class="te_part_title">The main medium of instruction used in the lectures is:</div>'
+            + radios("q3", ["Cantonese", "English", "Putonghua", "French", "German", "Others"]) +
+            '<div class="te_part_title">Before taking this course, my interest in it was:</div>'
+            + radios("q4", ["Very strong", "Strong", "Mild", "Not interested at all"]) +
+            '<div class="te_part_title">Please estimate the percentage of classes you attended for this course:</div>'
+            + radios("q5", ["76-100%", "51-75%", "26-50%", "0-25%"]) +
             '<div class="te_part_title">Comments (optional)</div><textarea name="txt"></textarea>')
+
+
+def login_page():
+    return ('<!doctype html><html><body><form action="index.php" method="post">'
+            '<input name="logintoken" value="ltok123"/>'
+            '<input name="username"/><input name="password"/></form></body></html>')
+
+
+def dashboard():
+    return (f'<!doctype html><html><body data-user-id="7">'
+            f'<script>var M={{cfg:{{sesskey:"{SESSKEY}",userid:7}}}};</script>'
+            f'"sesskey":"{SESSKEY}" Hello Test Student <a href="/user/profile.php?id=7">profile</a>'
+            f'</body></html>')
+
+
+def forum_page(cmid=50):
+    return (f'<div id="discussion-list-x" data-cmid="{cmid}" data-name="Announcements">'
+            f'<a href="/mod/forum/discuss.php?d=41">Midterm notice</a></div>')
+
+
+def discuss_page():
+    return ('<h3 class="discussionname">Midterm notice</h3>'
+            '<div class="post-content-container"><p>Midterm on <b>6 Nov</b>, 16:00</p></div>'
+            f'<time datetime="{time.strftime("%Y-%m-%dT%H:%M:%S+08:00", time.localtime(NOW - 3600))}">t</time>')
+
+
+def course_page():
+    return ('<ul><li id="module-70" class="activity label modtype_label">'
+            '<div class="contentwithoutlink"><p>期末考试在12月</p></div></li></ul>')
+
+
+def assign_view(cmid=99, action=None):
+    if action == "editsubmission":
+        itemid = STATE["draft_itemid"]
+        return (f'<form action="/mod/assign/view.php" method="post">'
+                f'<input type="hidden" name="id" value="{cmid}"/>'
+                f'<input type="hidden" name="action" value="savesubmission"/>'
+                f'<input type="hidden" name="sesskey" value="{SESSKEY}"/>'
+                f'<input type="hidden" name="_qf__mod_assign_submission_form" value="1"/>'
+                f'<input value="{itemid}" name="files_filemanager" type="hidden" id="id_files_filemanager"/>'
+                f'</form>'
+                f'<script>"client_id":"cid123","author":"Test Student",'
+                f'"context":{{"id":100}},'
+                f'"repositories":{{"5":{{"id":"5","name":"Upload a file","type":"upload"}}}}'
+                f',"itemid":{itemid}</script>')
+    if action == "submit":
+        return (f'<form method="post"><input type="hidden" name="id" value="{cmid}"/>'
+                f'<input type="hidden" name="action" value="confirmsubmit"/>'
+                f'<input type="hidden" name="sesskey" value="{SESSKEY}"/>'
+                f'<input type="hidden" name="submitbutton" value="Continue"/></form>')
+    status = STATE.get("assign_status", "No submissions have been made yet")
+    return (f'<div class="submissionstatustable"><table class="generaltable">'
+            f'<tr><th scope="row">Submission status</th><td>{status}</td></tr>'
+            f'<tr><th scope="row">Grading status</th><td>Not graded</td></tr>'
+            f'<tr><th scope="row">Last modified</th><td>-</td></tr>'
+            f'</table></div>'
+            f'<a href="/mod/assign/view.php?id={cmid}&action=editsubmission">Edit</a>')
+
+
+def _host_of(handler) -> str:
+    return f"http://127.0.0.1:{handler.server.server_address[1]}"
 
 
 class Handler(BaseHTTPRequestHandler):
     def log_message(self, *a):
         pass
 
-    def reply(self, body, ctype="application/json"):
+    def reply(self, body, ctype="application/json", code=200, headers=None):
         raw = body if isinstance(body, bytes) else (body if isinstance(body, str) else json.dumps(body)).encode()
-        self.send_response(200)
+        self.send_response(code)
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(raw)))
+        for k, v in (headers or {}).items():
+            self.send_header(k, v)
         self.end_headers()
         self.wfile.write(raw)
 
     def do_POST(self):
         path, n = urlparse(self.path).path, int(self.headers.get("Content-Length", 0))
         raw = self.rfile.read(n)
+        ctype = self.headers.get("Content-Type", "")
         if path == "/webservice/upload.php":
             text = raw.decode(errors="ignore")
             names = re.findall(r'Content-Disposition:[^\r\n]*filename="([^"]*)"', text)
@@ -86,17 +217,64 @@ class Handler(BaseHTTPRequestHandler):
                 LOG["next_itemid"] += 1
             LOG["uploads"].append({"itemid": itemid, "files": names, "asked": asked})
             return self.reply([{"itemid": int(itemid), "filename": name} for name in names])
+        if path == "/repository/repository_ajax.php":
+            q = parse_qs(urlparse(self.path).query)
+            action = (q.get("action") or ["upload"])[0]
+            text = raw.decode(errors="ignore")
+            names = re.findall(r'Content-Disposition:[^\r\n]*filename="([^"]*)"', text)
+            m = re.search(r'name="itemid"\r\n\r\n([0-9]+)', text)
+            itemid = m.group(1) if m else str(STATE["draft_itemid"])
+            LOG["uploads"].append({"itemid": itemid, "files": names or ["upload.bin"], "asked": itemid, "via": "web"})
+            if action == "upload":
+                return self.reply({"url": f"http://x/draft/{itemid}/f", "id": int(itemid),
+                                   "file": (names or ["upload.bin"])[0]})
+            return self.reply({"list": []})
+        if "application/json" in ctype:
+            try:
+                body = json.loads(raw.decode() or "null")
+            except ValueError:
+                body = None
+            if path == "/lib/ajax/service.php":
+                if not STATE["logged_in"]:
+                    return self.reply([{"error": True, "exception": {"message": "not logged in", "errorcode": "requirelogin"}}])
+                req = body[0] if isinstance(body, list) and body else {}
+                method, args = req.get("methodname"), req.get("args") or {}
+                data = ajax(method, args)
+                if isinstance(data, dict) and data.get("exception"):
+                    return self.reply([{"error": True, "exception": data}])
+                host = _host_of(self)
+                if isinstance(data, str):
+                    data = data.replace("http://COURSE", host)
+                else:
+                    data = json.loads(json.dumps(data).replace("http://COURSE", host))
+                return self.reply([{"error": False, "data": data}])
+            if path == "/auth/pwd/tencent/login":
+                ok = decrypt(body["password"]) == PW
+                return self.reply({"data": {"success": ok, "message": "" if ok else "bad password"}})
         form = {k: v[0] for k, v in parse_qs(raw.decode(errors="ignore")).items()}
         if path == "/login/token.php":
             return self.reply({"token": TOKEN} if form.get("password") == PW else {"error": "Invalid login", "errorcode": "invalidlogin"})
+        if path == "/login/index.php":
+            if form.get("password") == PW and form.get("username"):
+                STATE["logged_in"] = True
+                return self.reply(dashboard(), "text/html", headers={"Set-Cookie": "MoodleSession=sessmock; Path=/"})
+            return self.reply(login_page() + "<div>Invalid login</div>", "text/html")
         if path == "/webservice/rest/server.php":
             LOG["calls"].append(form.get("wsfunction"))
             if form.get("wstoken") != TOKEN:
                 return self.reply({"exception": "x", "errorcode": "invalidtoken", "message": "bad token"})
             return self.reply(moodle(form["wsfunction"], form))
-        if path == "/auth/pwd/tencent/login":
-            ok = decrypt(json.loads(raw)["password"]) == PW
-            return self.reply({"data": {"success": ok, "message": "" if ok else "bad password"}})
+        if path == "/mod/assign/view.php":
+            action = form.get("action")
+            if action == "savesubmission":
+                LOG["saved"].append({"fn": "web_save_submission", "itemid": form.get("files_filemanager")})
+                STATE["assign_status"] = "Draft (not submitted)"
+                return self.reply(assign_view(int(form.get("id") or 99)), "text/html")
+            if action == "confirmsubmit":
+                LOG["saved"].append({"fn": "web_submit_for_grading", "itemid": None})
+                STATE["assign_status"] = "Submitted for grading"
+                return self.reply(assign_view(int(form.get("id") or 99)), "text/html")
+            return self.reply(assign_view(int(form.get("id") or 99), action), "text/html")
         if path == "/mis/student/te/submit.do":
             LOG["submitted"].append((parse_qs(urlparse(self.path).query)["sectionId"][0], form))
             return self.reply("ok", "text/html")
@@ -104,6 +282,23 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         u = urlparse(self.path)
+        if u.path == "/login/index.php":
+            return self.reply(login_page(), "text/html")
+        if u.path in ("/my/", "/my/index.php"):
+            if not STATE["logged_in"]:
+                return self.reply(login_page(), "text/html")
+            return self.reply(dashboard(), "text/html")
+        if u.path == "/mod/forum/view.php":
+            return self.reply(forum_page(int((parse_qs(u.query).get("id") or [50])[0])), "text/html")
+        if u.path == "/mod/forum/discuss.php":
+            return self.reply(discuss_page(), "text/html")
+        if u.path == "/course/view.php":
+            return self.reply(course_page(), "text/html")
+        if u.path == "/mod/assign/view.php":
+            q = parse_qs(u.query)
+            return self.reply(assign_view(int((q.get("id") or [99])[0]), (q.get("action") or [None])[0]), "text/html")
+        if u.path == "/mod/page/view.php":
+            return self.reply('<div class="box generalbox"><p>page body</p></div>', "text/html")
         pages = {
             "/auth/flow/login/getSm2PubK": {"data": PUB_HEX},
             "/auth/account/app/list": {"data": [{"url": "3bvkl8pks1ki04nirus0g", "displayName": "mis_2006", "accountNameList": ["u1"]}]},
@@ -115,7 +310,10 @@ class Handler(BaseHTTPRequestHandler):
         }
         if u.path.startswith("/auth/sso/login/"):
             return self.reply("<html>ok</html>", "text/html")
-        self.reply(pages[u.path], "text/html" if u.path.startswith("/mis") else "application/json") if u.path in pages else self.send_error(404)
+        if u.path in pages:
+            body = pages[u.path]
+            return self.reply(body, "text/html" if u.path.startswith("/mis") else "application/json")
+        self.send_error(404)
 
 
 EVAL = {"open": True}
@@ -134,7 +332,8 @@ def site(tmp_path, monkeypatch):
     monkeypatch.setenv("ISPACE_PASSWORD", PW)
     for k in ("EXMAIL_USER", "EXMAIL_PASSWORD", "EXMAIL_HOST"):
         monkeypatch.delenv(k, raising=False)
-    LOG.update(calls=[], submitted=[], saved=[], uploads=[], next_itemid=1)
+    LOG.update(calls=[], submitted=[], saved=[], uploads=[], ajax=[], next_itemid=1)
+    STATE.update(logged_in=False, draft_itemid=9001, assign_status="No submissions have been made yet")
     EVAL["open"] = True
     from portal_mcp import tools
     from portal_mcp.mail import tools as mail_tools

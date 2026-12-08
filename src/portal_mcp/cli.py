@@ -35,6 +35,8 @@ def add_tool_command(sub, fn, name: str | None = None) -> None:
             sp.add_argument("--no-" + flag[2:] if d else flag, dest=pname, action="store_false" if d else "store_true")
         elif "list" in str(prm.annotation):
             sp.add_argument(flag, nargs="*", type=kind)
+        elif "dict" in str(prm.annotation):
+            sp.add_argument(flag, type=json.loads, default=d)
         else:
             sp.add_argument(flag, type=type(d), default=d)
 
