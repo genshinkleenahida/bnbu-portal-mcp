@@ -5,6 +5,7 @@ notice tests already describe are forwarded to moodle(), with the same form-stri
 webservice path uses, so patches of moodle() keep working. ISPACE_TOKEN still hits /webservice/rest.
 """
 import json
+import os
 import re
 import secrets
 import threading
@@ -335,6 +336,12 @@ def site(tmp_path, monkeypatch):
     monkeypatch.setenv("ISPACE_PASSWORD", PW)
     for k in ("EXMAIL_USER", "EXMAIL_PASSWORD", "EXMAIL_HOST"):
         monkeypatch.delenv(k, raising=False)
+    for k in ("NO_PROXY", "no_proxy"):
+        hosts = [h.strip() for h in os.environ.get(k, "").split(",") if h.strip()]
+        for h in ("127.0.0.1", "localhost"):
+            if h not in hosts:
+                hosts.append(h)
+        monkeypatch.setenv(k, ",".join(hosts))
     LOG.update(calls=[], submitted=[], saved=[], uploads=[], ajax=[], next_itemid=1)
     STATE.update(logged_in=False, draft_itemid=9001, assign_status="No submissions have been made yet",
                  ws_assign_status="new")
