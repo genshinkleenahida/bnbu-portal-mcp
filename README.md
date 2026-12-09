@@ -2,7 +2,7 @@
 
 **中文** · [English](#english)
 
-让 AI 助手（Claude、Cursor、Codex 等）直接读取你在 **北师香港浸会大学（BNBU）iSpace** 上的课程、课件、作业和 MIS 信息，以及学校邮箱。支持 MCP 服务器和命令行两种用法，兼容 Windows、macOS、Linux。
+让 AI 助手（Codex、Claude Code、Antigravity 等）直接读取你在 **北师香港浸会大学（BNBU）iSpace** 上的课程、课件、作业和 MIS 信息，以及学校邮箱。支持 MCP 服务器和命令行两种用法，兼容 Windows、macOS、Linux。
 
 > 非官方项目，与 BNBU 无关。仅访问你自己的 iSpace 账号与学校邮箱内可见的内容。
 
@@ -24,7 +24,7 @@
 
 ## 学校邮箱
 
-学校邮箱为腾讯企业邮。校园网或外部网络常封禁 IMAP/SMTP 端口，本工具走 **Exchange ActiveSync（HTTPS）**（`https://ex.exmail.qq.com`），与 iSpace 账号分开登录。
+学校邮箱为腾讯企业邮。本工具走 **Exchange ActiveSync（HTTPS）**（`https://ex.exmail.qq.com`），与 iSpace 账号分开登录。
 
 首次同步默认拉取最近 **90 天** 邮件，搜索基于本地缓存；如需全量同步，运行 `portal-mcp mail sync --full`。
 
@@ -55,7 +55,7 @@ MIT
 
 ## English
 
-Lets AI assistants (Claude, Cursor, Codex, etc.) read your **BNBU iSpace** courses, materials, assignments, and MIS info, plus your school mailbox. Works as an MCP server or CLI on Windows, macOS, and Linux.
+Lets AI assistants (Codex, Claude Code, Antigravity, etc.) read your **BNBU iSpace** courses, materials, assignments, and MIS info, plus your school mailbox. Works as an MCP server or CLI on Windows, macOS, and Linux.
 
 > Unofficial project, not affiliated with BNBU. It only accesses what your own iSpace account and school mailbox can see.
 
@@ -77,7 +77,7 @@ Every tool is also available directly from the CLI (JSON output). Run `portal-mc
 
 ### School Mail
 
-BNBU uses Tencent Enterprise Mail. Because IMAP/SMTP ports are often blocked, this tool uses **Exchange ActiveSync over HTTPS** (`https://ex.exmail.qq.com`), with credentials stored separately from iSpace.
+BNBU uses Tencent Enterprise Mail. This tool uses **Exchange ActiveSync over HTTPS** (`https://ex.exmail.qq.com`), with credentials stored separately from iSpace.
 
 The first sync fetches roughly the last **90 days** and search runs on the local cache. Run `portal-mcp mail sync --full` to download the full mailbox.
 
