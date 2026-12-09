@@ -1,9 +1,11 @@
 """Pure-Python SM3 hash and SM2 encryption (C1C3C2): just what the BNBU single sign-on login form needs."""
+import re
 import secrets
 import struct
 
 P = 0xFFFFFFFEFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF00000000FFFFFFFFFFFFFFFF
 A = P - 3
+B = 0x28E9FA9E9D9F5E344D5A9E4BCF6509A7F39789F515AB8F92DDBCBD414D940E93
 N = 0xFFFFFFFEFFFFFFFFFFFFFFFFFFFFFFFF7203DF6B21C6052B53BBF40939D54123
 G = (0x32C4AE2C1F1981195F9904466A39C9948FE30BBFF2660BE1715A4589334C74C7,
      0xBC3736A2F4F6779C59BDCEE36B692153D0A9877CC62A474002DF32E52139F0A0)
@@ -69,13 +71,21 @@ def _kdf(z: bytes, n: int) -> bytes:
 
 def encrypt(public_key_hex: str, plaintext: bytes) -> str:
     """Return lowercase hex 04||x1||y1||C3||C2. The key is x||y in hex (a leading 04 is accepted)."""
-    pk = public_key_hex.strip()[-128:]
-    pub = (int(pk[:64], 16), int(pk[64:], 16))
+    if not isinstance(public_key_hex, str) or not re.fullmatch(r"(?:04)?[0-9a-fA-F]{128}", public_key_hex):
+        raise ValueError("Invalid SM2 public key encoding")
+    pk = public_key_hex[-128:]
+    x, y = int(pk[:64], 16), int(pk[64:], 16)
+    if not (0 <= x < P and 0 <= y < P) or (y * y - (x * x * x + A * x + B)) % P:
+        raise ValueError("Invalid SM2 public key point")
+    pub = (x, y)
     while True:
         k = secrets.randbelow(N - 1) + 1
-        x2, y2 = (c.to_bytes(32, "big") for c in _mul(k, pub))
+        shared, ephemeral = _mul(k, pub), _mul(k, G)
+        if shared is None or ephemeral is None:
+            raise ValueError("SM2 multiplication produced the point at infinity")
+        x2, y2 = (c.to_bytes(32, "big") for c in shared)
         t = _kdf(x2 + y2, len(plaintext))
-        if any(t):
+        if not plaintext or any(t):
             break
-    c1 = b"".join(c.to_bytes(32, "big") for c in _mul(k, G))
+    c1 = b"".join(c.to_bytes(32, "big") for c in ephemeral)
     return (b"\x04" + c1 + sm3(x2 + plaintext + y2) + bytes(a ^ b for a, b in zip(plaintext, t))).hex()

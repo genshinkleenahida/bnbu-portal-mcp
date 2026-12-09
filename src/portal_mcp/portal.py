@@ -3,12 +3,12 @@ import html
 import os
 import re
 from html.parser import HTMLParser
-from urllib.parse import quote, urljoin
+from urllib.parse import quote, urljoin, urlsplit
 
 import httpx
 
-from . import sm2
-from .client import ISpaceError, get_credentials
+from . import html_parse, sm2
+from .client import ISpaceError, _origin, get_credentials
 
 # SSO application id, then the display-name prefix used when the id is not in the list
 APPS = {"mis": ("3bvkl8pks1ki04nirus0g", "mis_2006"), "oa": ("na3j8azrv30vamqac8yg", "portal")}
@@ -53,10 +53,8 @@ class _Tables(HTMLParser):
             self._cell.append(data)
 
 
-def _options(page: str, select_pattern: str) -> list[dict]:
-    sel = re.search(select_pattern, page, re.S)
-    return [{"id": i, "name": _text(n), "selected": "selected" in a}
-            for i, a, n in re.findall(r'<option\s+value="([^"]*)"([^>]*)>([^<]*)</option>', sel.group(0) if sel else "")]
+def _options(page: str, **attrs: str) -> list[dict]:
+    return html_parse.parse_options(page, lambda select: all(select.get(k) == v for k, v in attrs.items()))
 
 
 class Portal:
@@ -72,10 +70,12 @@ class Portal:
     def _sso_login(self) -> None:
         user, pw = get_credentials()
         try:
-            key = self.http.get(f"{self.url['sso']}/auth/flow/login/getSm2PubK").json()["data"]
-            j = self.http.post(f"{self.url['sso']}/auth/pwd/tencent/login",
-                               json={"userName": user, "password": sm2.encrypt(key, pw.encode())}).json()
-        except (httpx.HTTPError, ValueError, KeyError) as e:
+            key = self.http.get(f"{self.url['sso']}/auth/flow/login/getSm2PubK",
+                                follow_redirects=False).raise_for_status().json()["data"]
+            r = self.http.post(f"{self.url['sso']}/auth/pwd/tencent/login", follow_redirects=False,
+                               json={"userName": user, "password": sm2.encrypt(key, pw.encode())})
+            j = r.raise_for_status().json()
+        except (httpx.HTTPError, ValueError, TypeError, KeyError) as e:
             raise ISpaceError(f"Could not reach BNBU single sign-on ({type(e).__name__}).") from None
         d = j.get("data") or {}
         if not d.get("success"):
@@ -89,7 +89,8 @@ class Portal:
         key, prefix = APPS[app]
         sso = self.url["sso"]
         try:
-            apps = self.http.get(f"{sso}/auth/account/app/list", headers={"Accept": "application/json"}).json()["data"]
+            apps = self.http.get(f"{sso}/auth/account/app/list", follow_redirects=False,
+                                 headers={"Accept": "application/json"}).raise_for_status().json()["data"]
         except (httpx.HTTPError, ValueError, KeyError) as e:
             raise ISpaceError(f"Could not read the SSO application list ({type(e).__name__}).") from None
         chosen = next((a for a in apps if a.get("url") == key), None) or next(
@@ -99,15 +100,40 @@ class Portal:
         acct = (chosen.get("accountNameList") or [get_credentials()[0]])[0]
         if isinstance(acct, dict):
             acct = acct.get("name") or acct.get("accountName")
-        url = f"{sso}/auth/sso/login/{chosen['url']}?accountName={quote(str(acct), safe='')}"
-        for _ in range(12):  # follow the page's JavaScript redirects
-            r = self.http.get(url)
-            m = re.search(r"""onload=["']\s*redirect\(\s*'([^']+)'""", r.text) if r.status_code < 400 else None
-            if r.status_code >= 400:
+        url = f"{sso}/auth/sso/login/{quote(str(chosen['url']), safe='')}?accountName={quote(str(acct), safe='')}"
+        origins = {_origin(base) for base in self.url.values()}
+        allow_campus = all(origin and origin[0] == "https" and origin[1].endswith(".bnbu.edu.cn")
+                           for origin in origins)
+        for _ in range(12):
+            origin = _origin(url)
+            if not origin or (origin not in origins and not (
+                    allow_campus and origin[0] == "https" and origin[1].endswith(".bnbu.edu.cn")
+                    and origin[2] == 443)):
+                raise ISpaceError("Single sign-on redirected to an untrusted origin.")
+            try:
+                r = self.http.get(url, follow_redirects=False)
+            except httpx.HTTPError as e:
+                raise ISpaceError(f"Single sign-on could not open {app.upper()} ({type(e).__name__}).") from None
+            if 300 <= r.status_code < 400:
+                location = r.headers.get("Location")
+            elif r.is_success:
+                handlers = html_parse.extract_elements(r.text, predicate=lambda attrs: "onload" in attrs)
+                location = None
+                for element in handlers:
+                    match = re.match(r"""\s*redirect\(\s*(['\"])(.*?)\1""", element.attrs["onload"])
+                    if match:
+                        location = match.group(2)
+                        break
+                if not location and not self._expired(app, r):
+                    return
+            else:
+                location = None
+            if not location:
                 raise ISpaceError(f"Single sign-on could not open {app.upper()} (HTTP {r.status_code}).")
-            if not m:
-                return
-            url = urljoin(str(r.url), m.group(1))
+            try:
+                url = urljoin(str(r.url), location)
+            except ValueError:
+                raise ISpaceError("Single sign-on redirected to an untrusted origin.") from None
         raise ISpaceError("Single sign-on redirected too many times.")
 
     def _ensure(self, app: str) -> None:
@@ -117,10 +143,33 @@ class Portal:
             self._launch(app)
             self.ready.add(app)
 
-    @staticmethod
-    def _expired(app: str, r: httpx.Response) -> bool:
+    def _expired(self, app: str, r: httpx.Response) -> bool:
+        def login_url(url):
+            try:
+                path = urlsplit(url).path.rstrip("/")
+            except ValueError:
+                return False
+            if path == "/auth/sso/login" or path.startswith("/auth/sso/login/"):
+                return False
+            origin = _origin(url)
+            sso = origin is not None and origin == _origin(self.url["sso"])
+            return path == "/auth" or path.startswith("/auth/") or (sso and (
+                path == urlsplit(self.url["sso"]).path.rstrip("/") or origin != _origin(self.url[app])))
+
+        for response in [*r.history, r]:
+            url = str(response.url)
+            location = response.headers.get("Location") if 300 <= response.status_code < 400 else None
+            try:
+                redirect_url = urljoin(url, location) if location else ""
+            except ValueError:
+                redirect_url = ""
+            if login_url(url) or (redirect_url and login_url(redirect_url)):
+                return True
+        if r.status_code in (401, 403):
+            return True
         if app == "mis":
-            return r.status_code == 403 or "login_error" in str(r.url) or "Timeout, please" in r.text[:2000]
+            return ("login_error" in str(r.url) or "Timeout, please" in r.text[:2000]
+                    or "getSm2PubK" in r.text)
         try:
             j = r.json()
             return isinstance(j, dict) and j.get("errorCode") == "002"
@@ -135,11 +184,12 @@ class Portal:
                 r = self.http.request("POST" if "data" in kw else "GET", self.url[app] + path, **kw)
             except httpx.HTTPError as e:
                 raise ISpaceError(f"{app.upper()} request failed ({type(e).__name__}).") from None
-            if self._expired(app, r) and retry:
+            expired = self._expired(app, r)
+            if expired and retry:
                 self.signed_in = False
                 self.ready.clear()
                 continue
-            if self._expired(app, r) or r.status_code >= 400:
+            if expired or r.status_code >= 400:
                 raise ISpaceError(f"{app.upper()} refused the request (HTTP {r.status_code}); the page may not be "
                                   "available for this account.")
             return r
@@ -153,7 +203,7 @@ class Portal:
     # ---- MIS ----
     def mis_timetable(self, semester_id: str = "") -> dict:
         page = self.mis_get("/mis/student/tts/timetable.do", {"semesterId": semester_id} if semester_id else None)
-        semesters = _options(page, r'<select id="semesterList".*?</select>')
+        semesters = _options(page, id="semesterList")
         courses = []
         for rows in _Tables(page).tables:
             hdr = next((r for r in rows if any(c[1] == "Course Code" for c in r)), None)
@@ -171,7 +221,7 @@ class Portal:
     def mis_grades(self, academic_year_id: str = "") -> dict:
         page = self._send("mis", "/mis/student/ssm/gradepublish/webReport.do", **(
             {"data": {"id": academic_year_id, "button": "Go"}} if academic_year_id else {})).text
-        years = _options(page, r'<select name="id" id="id">.*?</select>')
+        years = _options(page, name="id", id="id")
         semesters, cur = [], None
         for rows in _Tables(page).tables:
             for r in rows:

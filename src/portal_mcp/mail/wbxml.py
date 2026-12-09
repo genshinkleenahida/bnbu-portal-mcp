@@ -164,22 +164,31 @@ def encode(root: Node) -> bytes:
 def decode(data: bytes) -> Node | None:
     if not data:
         return None
-    i = 0
+    i = 1  # The version byte precedes all multi-byte header fields.
 
-    def mb():
+    def mb() -> int:
         nonlocal i
         n = 0
-        while True:
+        for _ in range(5):
+            if i == len(data):
+                raise ValueError("Truncated WBXML multi-byte integer")
             b = data[i]
             i += 1
             n = (n << 7) | (b & 0x7F)
+            if n > 0xFFFFFFFF:
+                break
             if not b & 0x80:
                 return n
+        raise ValueError("WBXML multi-byte integer exceeds 32 bits")
 
-    i = 1  # version
-    mb()  # publicid
+    public_id = mb()
+    public_id_index = mb() if public_id == 0 else None
     mb()  # charset
     sl = mb()
+    if i + sl > len(data):
+        raise ValueError("Truncated WBXML string table")
+    if public_id_index is not None and public_id_index >= sl:
+        raise ValueError("WBXML public ID is outside the string table")
     i += sl
     page = 0
     stack: list[Node] = []
@@ -188,33 +197,50 @@ def decode(data: bytes) -> Node | None:
         b = data[i]
         i += 1
         if b == 0x00:
+            if i == len(data):
+                raise ValueError("Truncated WBXML page switch")
             page = data[i]
             i += 1
         elif b == 0x01:
+            if not stack:
+                raise ValueError("Unexpected WBXML end tag")
             stack.pop()
         elif b in (0x03, 0xC3):
+            if not stack:
+                raise ValueError("WBXML data outside an element")
             if b == 0x03:
-                j = data.index(0, i)
+                j = data.find(b"\x00", i)
+                if j == -1:
+                    raise ValueError("Unterminated WBXML inline string")
                 v: object = data[i:j].decode("utf-8", "replace")
                 i = j + 1
             else:
                 ln = mb()
+                if i + ln > len(data):
+                    raise ValueError("Truncated WBXML opaque data")
                 v = data[i:i + ln]
                 i += ln
-            if stack:
-                cur = stack[-1]
-                if isinstance(v, str) and isinstance(cur.value, str):
-                    cur.value += v
-                else:
-                    cur.value = v
+            cur = stack[-1]
+            if isinstance(v, str) and isinstance(cur.value, str):
+                cur.value += v
+            else:
+                cur.value = v
         else:
             tok = b & 0x3F
+            if tok < 0x05 or b & 0x80:
+                raise ValueError(f"Unsupported WBXML token 0x{b:02x}")
             pname, tags = PAGES.get(page, (f"P{page}", {}))
             n = Node(f"{pname}:{tags.get(tok, f'T{tok:02x}')}")
             if stack:
                 stack[-1].children.append(n)
             else:
+                if root is not None:
+                    raise ValueError("Multiple WBXML root elements")
                 root = n
             if b & 0x40:
                 stack.append(n)
+    if stack:
+        raise ValueError("Unclosed WBXML element")
+    if root is None:
+        raise ValueError("Missing WBXML root element")
     return root

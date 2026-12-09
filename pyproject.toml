@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "bnbu-portal-mcp"
-version = "0.2.1"
+version = "0.2.2"
 description = "MCP server + CLI for BNBU iSpace and school mail (Tencent exmail over ActiveSync)"
 readme = "README.md"
 requires-python = ">=3.10"

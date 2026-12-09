@@ -1,7 +1,8 @@
 """Plain-text information on iSpace: announcements, course page text, notifications, keyword search. Read-only."""
 import re
+from concurrent.futures import ThreadPoolExecutor
 
-from .client import ISpace, ISpaceError, fmt_time, html_to_text
+from .client import ISpace, ISpaceError, MOODLE_4_0, fmt_time, html_to_text
 
 # Default search: exam times / scope, in English and Chinese.
 EXAM = (r"\bexam|\bmid-?terms?\b|\bfinals?\b|\bquiz|\btests?\b|\bassessment|"
@@ -27,22 +28,43 @@ def _warnings(response, errors, where):
             errors.append(f"{where}: {w.get('message') or w.get('warningcode') or 'incomplete result'}")
 
 
-def _announcements_from_pages(c: ISpace, names: dict, per_forum: int, max_chars: int) -> list[dict]:
-    """Forum HTML used when mod_forum_* is not on the AJAX service (web session, no mobile token)."""
-    posts = []
-    for cid, cname in names.items():
-        try:
-            state = c._course_state(cid)
-        except ISpaceError:
+def _announcements_from_pages(c: ISpace, names: dict, per_forum: int, max_chars: int, *, errors=None) -> list[dict]:
+    """Forum HTML used when mod_forum_* is unavailable on the AJAX service."""
+    tasks = _visible_modules(c._course_states_map(names), names, "forum", errors)
+
+    def fetch(cname, cm):
+        return c.forum_posts(int(cm["id"]), cname, max_chars, limit=per_forum)
+
+    tasks = ((cm["id"], cname, cm) for _, cname, cm in tasks)
+    return sorted(_from_pages(tasks, fetch, "forum", errors), key=lambda x: x["ts"], reverse=True)
+
+
+def _visible_modules(states, names, kind, errors):
+    for cid, state in states.items():
+        if isinstance(state, ISpaceError):
+            if errors is not None:
+                errors.append(f"course {cid}: {state}")
             continue
         for cm in state.get("cm") or []:
-            if cm.get("module") != "forum" or not cm.get("uservisible", True):
-                continue
-            try:
-                posts.extend(c.forum_posts(int(cm["id"]), cname, max_chars)[:per_forum])
-            except ISpaceError:
-                continue
-    return sorted(posts, key=lambda x: x["ts"], reverse=True)
+            if cm.get("module") == kind and cm.get("uservisible", True):
+                yield cid, names[cid], cm
+
+
+def _from_pages(tasks, fetch, kind, errors):
+    def attempt(task):
+        ref, *args = task
+        try:
+            return fetch(*args), None
+        except ISpaceError as e:
+            return [], f"{kind} {ref}: {e}"
+
+    rows = []
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        for result, error in pool.map(attempt, tasks):
+            rows.extend(result)
+            if error and errors is not None:
+                errors.append(error)
+    return rows
 
 
 def announcements(c: ISpace, courseids=None, per_forum: int = 20, max_chars: int = 2000,
@@ -52,9 +74,8 @@ def announcements(c: ISpace, courseids=None, per_forum: int = 20, max_chars: int
     try:
         forums = c.call("mod_forum_get_forums_by_courses", courseids=list(names))
     except ISpaceError as e:
-        web = _announcements_from_pages(c, names, per_forum, max_chars) if _ajax_method_missing(e) else []
-        if web:
-            return web
+        if _ajax_method_missing(e):
+            return _announcements_from_pages(c, names, per_forum, max_chars, errors=_errors)
         if _errors is not None:
             _errors.append(f"forums: {e}")
         return []
@@ -88,33 +109,35 @@ def announcements(c: ISpace, courseids=None, per_forum: int = 20, max_chars: int
     return sorted(posts, key=lambda x: x["ts"], reverse=True)
 
 
-def _modules_from_pages(c: ISpace, names: dict, kind: str, max_chars: int) -> list[dict]:
-    rows = []
-    for cid, cname in names.items():
-        try:
-            if kind == "label":
-                rows.extend(c.label_texts(cid, cname, max_chars))
-            elif kind == "page":
-                state = c._course_state(cid)
-                for cm in state.get("cm") or []:
-                    if cm.get("module") != "page" or not cm.get("uservisible", True):
-                        continue
-                    row = c.page_text(int(cm["id"]), cname, cm.get("name") or "", max_chars)
-                    if row:
-                        rows.append(row)
-        except ISpaceError:
-            continue
-    return rows
+def _modules_from_pages(c: ISpace, names: dict, kind: str, max_chars: int, *, errors=None, states=None) -> list[dict]:
+    if states is None:
+        states = c._course_states_map(names)
+    tasks = _visible_modules(states, names, kind, errors)
+    if kind == "label":
+        courses = {cid: cname for cid, cname, _ in tasks}
+
+        def fetch(cid, cname):
+            return [row for row in c.course_page_texts(cid, cname, max_chars, _state=states[cid])
+                    if row["kind"] == "label"]
+
+        return _from_pages(((cid, cid, cname) for cid, cname in courses.items()), fetch, kind, errors)
+
+    def fetch(cname, cm):
+        row = c.page_text(int(cm["id"]), cname, cm.get("name") or "", max_chars)
+        return [row] if row else []
+
+    return _from_pages(((cm["id"], cname, cm) for _, cname, cm in tasks), fetch, kind, errors)
 
 
-def _module_text(c, names, kind, max_chars, errors=None):
+def _module_text(c, names, kind, max_chars, errors=None, *, states=None):
+    if not names:
+        return []
     key = kind + "s"
     try:
         response = c.call(f"mod_{kind}_get_{key}_by_courses", courseids=list(names))
     except ISpaceError as e:
-        web = _modules_from_pages(c, names, kind, max_chars) if _ajax_method_missing(e) else []
-        if web:
-            return web
+        if _ajax_method_missing(e):
+            return _modules_from_pages(c, names, kind, max_chars, errors=errors, states=states)
         raise
     _warnings(response, errors, kind)
     rows = []
@@ -139,18 +162,31 @@ def course_text(c: ISpace, courseids=None, max_chars: int = 2000) -> list[dict]:
             items.append({"id": ref, "course": names.get(int(cid)), "kind": kind, "name": html_to_text(name),
                           "date": fmt_time(ts), "ts": ts or 0, "text": text[:max_chars or None]})
 
-    for cid in names:
+    web_courses = {}
+    for cid, cname in names.items():
         try:
             for s in c.call("core_course_get_contents", courseid=cid):
                 add(cid, "section", s.get("name"), s.get("summary"), ref=s["id"])
                 for m in s.get("modules", []):
                     if m.get("modname") not in ("label", "page"):  # those are read in full below
                         add(cid, m["modname"], m["name"], m.get("description"), ref=m["id"])
-        except ISpaceError:
-            pass
-    for kind in ("label", "page"):
+        except ISpaceError as e:
+            if _ajax_method_missing(e):
+                web_courses[cid] = cname
+
+    states = c._course_states_map(names) if web_courses else None
+    if web_courses:
+        def fetch(cid, cname):
+            state = states[cid]
+            return c.course_page_texts(cid, cname, max_chars, _state={} if isinstance(state, ISpaceError) else state)
+
+        tasks = ((cid, cid, cname) for cid, cname in web_courses.items())
+        items.extend(_from_pages(tasks, fetch, "course", None))
+    label_names = {cid: cname for cid, cname in names.items() if cid not in web_courses}
+    for kind, course_names in (("label", label_names), ("page", names)):
         try:
-            items.extend(_module_text(c, names, kind, max_chars))
+            course_states = {cid: states[cid] for cid in course_names} if states is not None else None
+            items.extend(_module_text(c, course_names, kind, max_chars, states=course_states))
         except ISpaceError:
             pass
     return items
@@ -163,18 +199,39 @@ def _message_row(m, read, max_chars):
             "text": html_to_text(m.get("fullmessagehtml") or m.get("fullmessage"))[:max_chars or None]}
 
 
+def _try_read2(c) -> bool:
+    version = getattr(c, "moodle_version", None)
+    # Older sites can silently treat read=2 as read=1 and omit unread messages.
+    return version is not None and version >= MOODLE_4_0 and getattr(c, "_read2_supported", None) is not False
+
+
+def _read2_failed(c):
+    if getattr(c, "_read2_supported", None) is None:
+        c._read2_supported = False
+
+
 def notifications(c: ISpace, limit: int = 20, kind: str = "notifications", max_chars: int = 2000) -> list[dict]:
     """Notifications (kind='notifications') or direct messages (kind='conversations'), newest first.
     Nothing is marked as read."""
-    out = []
-    for read in (0, 1):
+    uid = c.userid()
+    out, failures = [], []
+    reads = (2, 0, 1) if _try_read2(c) else (0, 1)
+    for read in reads:
         try:
-            data = c.call("core_message_get_messages", useridto=c.userid(), useridfrom=0, type=kind, read=read,
+            data = c.call("core_message_get_messages", useridto=uid, useridfrom=0, type=kind, read=read,
                           newestfirst=1, limitnum=limit)
-        except ISpaceError:
+        except ISpaceError as e:
+            failures.append(e)
             continue
         for m in (data or {}).get("messages") or []:
             out.append(_message_row(m, read, max_chars))
+        if read == 2:
+            c._read2_supported = True
+            break
+    if len(failures) == len(reads):
+        raise failures[-1]
+    if reads[0] == 2 and failures:
+        _read2_failed(c)
     return sorted(out, key=lambda x: x["ts"], reverse=True)[:limit]
 
 
@@ -231,11 +288,11 @@ def _messages_since(c, kind, since, errors):
             offset += page_size
         return seen_ids & rows.keys(), False
 
-    version = getattr(c, "moodle_version", None)
     combined_errors = []
-    if version is not None and version >= 2022041900:
+    if _try_read2(c):
         _, failed_at_start = scan(2, combined_errors)
         if not failed_at_start:
+            c._read2_supported = True
             errors.extend(combined_errors)
             return rows.values()
 
@@ -248,6 +305,8 @@ def _messages_since(c, kind, since, errors):
         errors.append(f"{kind}: unread messages changed during the split scan; retry to verify coverage")
     if errors:
         errors[:0] = combined_errors
+    elif combined_errors:
+        _read2_failed(c)
     return rows.values()
 
 

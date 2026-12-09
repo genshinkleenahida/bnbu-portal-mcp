@@ -93,10 +93,17 @@ def test_split_read_failure_on_an_old_server_preserves_unread_rows():
     assert all(read != 2 for read, _, _ in c.calls)
 
 
-def test_public_list_honours_its_requested_limit():
+@pytest.mark.parametrize(("version", "cached_support", "expected_calls"), [
+    (2024100700, None, [(2, 0, 4)]),
+    (2021051700, None, [(0, 0, 4), (1, 0, 4)]),
+    (None, True, [(0, 0, 4), (1, 0, 4)]),
+])
+def test_public_list_honours_its_requested_limit(version, cached_support, expected_calls):
     c = Messages([100] * 60)
+    c.moodle_version = version
+    c._read2_supported = cached_support
     assert len(notifications(c, limit=4)) == 4
-    assert c.calls == [(0, 0, 4), (1, 0, 4)]
+    assert c.calls == expected_calls
 
 
 def test_discussion_failure_keeps_other_posts_from_the_same_forum():

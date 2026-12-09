@@ -123,12 +123,17 @@ def _lock_file(fh) -> None:
     if sys.platform == "win32":
         import msvcrt
         fh.seek(0)
-        if fh.read(1) != b"\0":
-            fh.seek(0)
-            fh.write(b"\0")
-            fh.flush()
-        fh.seek(0)
-        msvcrt.locking(fh.fileno(), msvcrt.LK_LOCK, 1)
+        # The CRT can lock byte zero even when the file is empty.
+        deadline = time.monotonic() + 60
+        while True:
+            try:
+                msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+                break
+            except OSError:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise
+                time.sleep(min(0.1, remaining))
     else:
         import fcntl
         fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
@@ -154,6 +159,8 @@ class Eas:
             raise MailError("Put the password in the keychain or EXMAIL_PASSWORD, not in the server URL.")
         if parsed.scheme not in ("https", "http") or not parsed.netloc:
             raise MailError(f"Bad mail server URL: {self.host}")
+        if parsed.scheme == "http" and parsed.hostname not in {"localhost", "127.0.0.1", "::1"}:
+            raise MailError("The mail server must use HTTPS. Plain HTTP is allowed only on loopback.")
         self.dir = Path(directory) if directory is not None else account_dir(user, self.host)
         self.dir.mkdir(parents=True, exist_ok=True)
         try:
@@ -172,7 +179,8 @@ class Eas:
             self._bind_account()
         if not self.device_id or len(self.device_id) > 32 or not self.device_id.replace("-", "").isalnum():
             raise MailError("Stored device id is unusable; delete the mail config folder and sync again.")
-        self.http = httpx.Client(timeout=120, transport=transport, headers={"User-Agent": f"portal-mcp/{__version__}"})
+        self.http = httpx.Client(timeout=120, transport=transport, trust_env=parsed.scheme == "https",
+                                 headers={"User-Agent": f"portal-mcp/{__version__}"})
 
     def _bind_account(self) -> None:
         """Caller holds the sync lock. A different address or server must not see the previous mailbox."""
@@ -232,12 +240,13 @@ class Eas:
                     self._lock_fh.close()
                     self._lock_fh = None
 
-    def _meta(self, k: str, v: str | None = None) -> str | None:
+    def _meta(self, k: str, v: str | None = None, commit: bool = True) -> str | None:
         if v is None:
             r = self.db.execute("SELECT v FROM meta WHERE k=?", (k,)).fetchone()
             return r[0] if r else None
         self.db.execute("INSERT OR REPLACE INTO meta VALUES (?,?)", (k, v))
-        self.db.commit()
+        if commit:
+            self.db.commit()
         return v
 
     def post(self, cmd: str, root: Node | None = None, raw: bytes | None = None, content_type: str | None = None,
@@ -268,56 +277,71 @@ class Eas:
             raise MailError(f"{cmd}: incomplete or invalid ActiveSync response.") from None
 
     def _provision(self) -> None:
+        def policy_key(root: Node | None) -> str:
+            if root is None or root.tag != "Provision:Provision":
+                raise MailError("Provisioning failed: no Provision response.")
+            status = root.find("Provision:Status")
+            if status is not None and root.text("Provision:Status") != "1":
+                raise MailError(f"Provisioning failed: status {root.text('Provision:Status')}.")
+            policies = root.find("Provision:Policies")
+            policy = policies.find("Provision:Policy") if policies is not None else None
+            if policy is None:
+                raise MailError("Provisioning failed: the server returned no policy.")
+            status = policy.find("Provision:Status")
+            if status is not None and policy.text("Provision:Status") != "1":
+                raise MailError(f"Provisioning failed: policy status {policy.text('Provision:Status')}.")
+            key = policy.text("Provision:PolicyKey", "").strip()
+            if not key:
+                raise MailError("Provisioning failed: the server returned no policy key.")
+            return key
+
         r1 = self.post("Provision", E("Provision:Provision", E("Provision:Policies", E("Provision:Policy",
                        E("Provision:PolicyType", value="MS-EAS-Provisioning-WBXML")))), _retry=False)
-        if r1 is None or r1.find("Policies") is None or r1.find("Policies").find("Policy") is None:
-            raise MailError("The server asked to provision this device but returned no policy.")
-        key = r1.find("Policies").find("Policy").text("PolicyKey")
+        key = policy_key(r1)
         r2 = self.post("Provision", E("Provision:Provision", E("Provision:Policies", E("Provision:Policy",
                        E("Provision:PolicyType", value="MS-EAS-Provisioning-WBXML"),
                        E("Provision:PolicyKey", value=key), E("Provision:Status", value="1")))), _retry=False)
-        if r2 is None or r2.find("Policies") is None or r2.find("Policies").find("Policy") is None:
-            raise MailError("Provisioning failed.")
-        self.policy_key = r2.find("Policies").find("Policy").text("PolicyKey") or "0"
-        self._meta("policy_key", self.policy_key)
+        key = policy_key(r2)
+        with self.db:
+            self._meta("policy_key", key, commit=False)
+        self.policy_key = key
 
     def _sync_folders(self) -> None:
         """Caller holds the sync lock."""
         key = self._meta("folder_key") or "0"
-        root = self.post("FolderSync", E("FolderHierarchy:FolderSync", E("FolderHierarchy:SyncKey", value=key)))
-        if root is None:
-            raise MailError("FolderSync returned an empty response.")
-        status = root.text("Status")
-        if status == "9":  # invalid sync key
-            self._meta("folder_key", "0")
-            if key != "0":
-                return self._sync_folders()
-            raise MailError("FolderSync status 9")
+        while True:
+            root = self.post("FolderSync", E("FolderHierarchy:FolderSync", E("FolderHierarchy:SyncKey", value=key)))
+            if root is None:
+                raise MailError("FolderSync returned an empty response.")
+            status = root.text("Status")
+            if status != "9" or key == "0":
+                break
+            key = "0"  # Keep the stored key until the replacement snapshot succeeds.
         if status != "1":
             raise MailError(f"FolderSync status {status}")
         ch = root.find("Changes")
         seen = []
-        for n in (ch.children if ch else []):
-            sid = n.text("ServerId")
-            if n.name in ("Add", "Update") and sid:
-                seen.append(sid)
-                self.db.execute(
-                    "INSERT INTO folders(id,parent,name,type) VALUES (?,?,?,?) ON CONFLICT(id) DO UPDATE SET "
-                    "parent=excluded.parent, name=excluded.name, type=excluded.type",
-                    (sid, n.text("ParentId"), n.text("DisplayName"), int(n.text("Type", "0"))))
-            elif n.name == "Delete" and sid:
-                self._drop_folder(sid)
-        if key == "0":
-            # A zero key is a full snapshot. Removals are not replayed as Delete commands.
-            if seen:
-                marks = ",".join("?" * len(seen))
-                stale = self.db.execute(f"SELECT id FROM folders WHERE id NOT IN ({marks})", seen).fetchall()
-            else:
-                stale = self.db.execute("SELECT id FROM folders").fetchall()
-            for (fid,) in stale:
-                self._drop_folder(fid)
-        self._meta("folder_key", root.text("SyncKey"))
-        self.db.commit()
+        with self.db:
+            for n in (ch.children if ch else []):
+                sid = n.text("ServerId")
+                if n.name in ("Add", "Update") and sid:
+                    seen.append(sid)
+                    self.db.execute(
+                        "INSERT INTO folders(id,parent,name,type) VALUES (?,?,?,?) ON CONFLICT(id) DO UPDATE SET "
+                        "parent=excluded.parent, name=excluded.name, type=excluded.type",
+                        (sid, n.text("ParentId"), n.text("DisplayName"), int(n.text("Type", "0"))))
+                elif n.name == "Delete" and sid:
+                    self._drop_folder(sid)
+            if key == "0":
+                # A zero key is a full snapshot. Removals are not replayed as Delete commands.
+                if seen:
+                    marks = ",".join("?" * len(seen))
+                    stale = self.db.execute(f"SELECT id FROM folders WHERE id NOT IN ({marks})", seen).fetchall()
+                else:
+                    stale = self.db.execute("SELECT id FROM folders").fetchall()
+                for (fid,) in stale:
+                    self._drop_folder(fid)
+            self._meta("folder_key", root.text("SyncKey"), commit=False)
 
     def _drop_folder(self, fid: str) -> None:
         self.db.execute("DELETE FROM messages WHERE folder=?", (fid,))
@@ -379,21 +403,21 @@ class Eas:
         if status in ("3", "8", "12"):  # invalid key / object not found / hierarchy changed
             if status == "12":
                 self._sync_folders()
-            self.db.execute("DELETE FROM messages WHERE folder=?", (fid,))
-            self.db.execute("UPDATE folders SET synckey='0', complete=0 WHERE id=?", (fid,))
-            self.db.commit()
+            with self.db:
+                self.db.execute("DELETE FROM messages WHERE folder=?", (fid,))
+                self.db.execute("UPDATE folders SET synckey='0', complete=0 WHERE id=?", (fid,))
+            # Commit the cache reset before asking the caller to retry.
             raise _Restart(status)
         if status != "1":
             raise MailError(f"Sync status {status} for folder {fid}")
-        self._apply(fid, coll.find("Commands"))
-        more = coll.find("MoreAvailable") is not None
-        self.db.execute("UPDATE folders SET synckey=?, synced_at=? WHERE id=?", (coll.text("SyncKey"), time.time(), fid))
-        self.db.commit()
-        return key == "0", more
+        with self.db:
+            self._apply(fid, coll.find("Commands"))
+            self.db.execute("UPDATE folders SET synckey=?, synced_at=? WHERE id=?", (coll.text("SyncKey"), time.time(), fid))
+        return key == "0", coll.find("MoreAvailable") is not None
 
     def _run(self, fid: str, filter_type: str, window: str) -> None:
-        self.db.execute("UPDATE folders SET window=? WHERE id=?", (window, fid))
-        self.db.commit()
+        with self.db:
+            self.db.execute("UPDATE folders SET window=? WHERE id=?", (window, fid))
         restarts = 0
         while True:
             try:
@@ -405,13 +429,13 @@ class Eas:
                 continue
             if not more and not was_initial:
                 break
-        self.db.execute("UPDATE folders SET complete=1, window=?, synced_at=? WHERE id=?", (window, time.time(), fid))
-        self.db.commit()
+        with self.db:
+            self.db.execute("UPDATE folders SET complete=1, window=?, synced_at=? WHERE id=?", (window, time.time(), fid))
 
     def _reset_folder(self, fid: str) -> None:
-        self.db.execute("DELETE FROM messages WHERE folder=?", (fid,))
-        self.db.execute("UPDATE folders SET synckey='0', complete=0, window='' WHERE id=?", (fid,))
-        self.db.commit()
+        with self.db:
+            self.db.execute("DELETE FROM messages WHERE folder=?", (fid,))
+            self.db.execute("UPDATE folders SET synckey='0', complete=0, window='' WHERE id=?", (fid,))
 
     def sync_folder(self, fid: str, full: bool = False, max_age: float = 20.0) -> dict:
         """Bring one folder's cache up to date. full=True downloads every message (filter 0).
@@ -446,9 +470,15 @@ class Eas:
                       key=lambda f: (f["type"] == 4, f["type"] != 2, f["type"] != 5))
         folders = []
         for f in todo:
-            info = self.sync_folder(f["id"], full=full, max_age=max_age)
+            entry = {"id": f["id"], "name": f["name"]}
+            try:
+                entry["window"] = self.sync_folder(f["id"], full=full, max_age=max_age)["window"]
+            except MailError as exc:
+                if f["type"] == 2:
+                    raise
+                entry.update(window=self.window_of(f["id"]), error=str(exc))
             n = self.db.execute("SELECT COUNT(*) FROM messages WHERE folder=?", (f["id"],)).fetchone()[0]
-            folders.append({"id": f["id"], "name": f["name"], "window": info["window"], "messages": n})
+            folders.append(dict(entry, messages=n))
         total = self.db.execute("SELECT COUNT(*) FROM messages").fetchone()[0]
         return {"requested": WINDOW_ALL if full else WINDOW_90D, "messages": total, "folders": folders}
 
@@ -549,5 +579,9 @@ class Eas:
                 raise
             res = self.post("SendMail", raw=mime, content_type="message/rfc822", version="12.1",
                             extra_params={"SaveInSent": "T" if save_in_sent else "F"})
-        if res is not None and res.text("Status") not in (None, "1"):
-            raise MailError(f"SendMail rejected by the server, status {res.text('Status')}")
+        if res is not None:
+            if res.tag != "ComposeMail:SendMail":
+                raise MailError(f"SendMail returned an unexpected response ({res.tag}).")
+            status = res.text("ComposeMail:Status")
+            if status != "1":
+                raise MailError(f"SendMail rejected by the server, status {status or 'missing'}")

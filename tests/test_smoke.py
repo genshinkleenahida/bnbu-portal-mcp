@@ -102,7 +102,10 @@ def test_evaluation_picks_best_by_label_not_by_position():
     assert plan["answers"]["Before taking this course, my interest in it was:"] == "Very strong"
     assert plan["answers"]["Please estimate the percentage of classes you attended for this course:"] == "76-100%"
     assert plan["answers"]["The main medium of instruction used in the lectures is:"] is None
-    assert plan["problems"] == ["Cannot rank the options of: The main medium of instruction used in the lectures is:"]
+    assert plan["problems"] == [
+        "Cannot rank the options of: The main medium of instruction used in the lectures is: "
+        "(options: Cantonese, English, Putonghua, French, German, Others)"
+    ]
     filled = evaluation.build_plan(form, answers={"medium of instruction": "English"})
     assert filled["answers"]["The main medium of instruction used in the lectures is:"] == "English" and not filled["problems"]
     assert evaluation.build_plan(form, answers={"medium of instruction": "Putonghua"})["answers"][

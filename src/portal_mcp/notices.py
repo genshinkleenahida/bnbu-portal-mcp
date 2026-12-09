@@ -4,6 +4,7 @@ import sqlite3
 import subprocess
 import sys
 import time
+from concurrent.futures import ThreadPoolExecutor
 
 from . import notice_state
 from .client import ISpace, ISpaceError
@@ -57,46 +58,52 @@ def _new_notices(c: ISpace, mark_seen: bool = True, now: float = 0, mail_from: s
             snapshots[source] = items, errors, boundary
         return snapshots
 
-    try:
-        scope, snapshots = _stable_read(c, read_ispace)
-        if any(items or not errors for items, errors, _ in snapshots.values()):
-            scopes.append(scope)
-        for source, (items, errors, boundary) in snapshots.items():
-            if errors:
-                sources[source] = {"status": "partial" if items else "error", "error": "; ".join(errors)}
-                if not items:
-                    continue
-            else:
-                sources[source] = {"status": "ok"}
-            try:
-                first, claimed = notice_state.process(
-                    scope, source, items, now, mark_seen=mark_seen, complete=not errors, desktop=desktop,
-                    first_days=FIRST_RUN_DAYS, checkpoint=boundary)
-            except (OSError, sqlite3.Error) as exc:
-                sources[source] = {"status": "error", "error": f"Could not record reminder state: {exc}"}
-                continue
-            fresh.extend(claimed)
-            first_checks.append(first)
-            sources[source]["first_run"] = first
-    except (ISpaceError, OSError, sqlite3.Error) as exc:
-        sources["ispace"] = {"status": "error", "error": str(exc)}
-
-    try:
+    def read_mail():
         mailbox = mail.client()
         scope = "mail:" + account_key(mailbox.user, mailbox.host)
-        items = mail.inbox_for_notices(mailbox)
-        scopes.append(scope)
-        first, claimed = notice_state.process(
-            scope, "mail", items, now, mark_seen=mark_seen, desktop=desktop, first_days=FIRST_RUN_DAYS,
-            fixed_baseline=True, eligible=lambda item: mail.sender_matches(item.get("from") or "", mail_from))
-        sources["mail"] = {"status": "ok", "first_run": first}
-        if not first_checks:
-            first_checks.append(first)
-        fresh.extend(claimed)
-    except MailNotConfigured:
-        sources["mail"] = {"status": "unconfigured"}
-    except (MailError, OSError, sqlite3.Error) as exc:
-        sources["mail"] = {"status": "error", "error": str(exc)}
+        return scope, mail.inbox_for_notices(mailbox)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        ispace_read = pool.submit(_stable_read, c, read_ispace)
+        mail_read = pool.submit(read_mail)
+        try:
+            scope, snapshots = ispace_read.result()
+            if any(items or not errors for items, errors, _ in snapshots.values()):
+                scopes.append(scope)
+            for source, (items, errors, boundary) in snapshots.items():
+                if errors:
+                    sources[source] = {"status": "partial" if items else "error", "error": "; ".join(errors)}
+                    if not items:
+                        continue
+                else:
+                    sources[source] = {"status": "ok"}
+                try:
+                    first, claimed = notice_state.process(
+                        scope, source, items, now, mark_seen=mark_seen, complete=not errors, desktop=desktop,
+                        first_days=FIRST_RUN_DAYS, checkpoint=boundary)
+                except (OSError, sqlite3.Error) as exc:
+                    sources[source] = {"status": "error", "error": f"Could not record reminder state: {exc}"}
+                    continue
+                fresh.extend(claimed)
+                first_checks.append(first)
+                sources[source]["first_run"] = first
+        except (ISpaceError, OSError, sqlite3.Error) as exc:
+            sources["ispace"] = {"status": "error", "error": str(exc)}
+
+        try:
+            scope, items = mail_read.result()
+            scopes.append(scope)
+            first, claimed = notice_state.process(
+                scope, "mail", items, now, mark_seen=mark_seen, desktop=desktop, first_days=FIRST_RUN_DAYS,
+                fixed_baseline=True, eligible=lambda item: mail.sender_matches(item.get("from") or "", mail_from))
+            sources["mail"] = {"status": "ok", "first_run": first}
+            if not first_checks:
+                first_checks.append(first)
+            fresh.extend(claimed)
+        except MailNotConfigured:
+            sources["mail"] = {"status": "unconfigured"}
+        except (MailError, OSError, sqlite3.Error) as exc:
+            sources["mail"] = {"status": "error", "error": str(exc)}
 
     result = {"first_run": bool(first_checks) and all(first_checks),
               "notices": sorted(fresh, key=lambda item: item["ts"], reverse=True), "sources": sources}
@@ -156,19 +163,24 @@ def notify(title: str, body: str) -> bool:
 
 
 def _deliver_pending(scopes, push, report):
-    batch = notice_state.pending(scopes)
+    now = time.time()
+    batch = notice_state.claim_pending(scopes, now=now)
     if not batch:
         return
+    ids = [row_id for row_id, _ in batch]
+    claimed_until = now + notice_state.OUTBOX_LEASE_SECONDS
     body = f"{len(batch)} new: " + "; ".join(title for _, title in batch[:3])
     try:
         accepted = push("iSpace", body)
     except Exception as e:
+        notice_state.release(ids, claimed_until=claimed_until)
         report(f"desktop: notification failed ({type(e).__name__}); will retry")
         return
     if accepted is False:
+        notice_state.release(ids, claimed_until=claimed_until)
         report("desktop: notification failed; will retry")
         return
-    notice_state.ack(row_id for row_id, _ in batch)
+    notice_state.ack(ids, claimed_until=claimed_until)
 
 
 def watch(c: ISpace, interval: float = 30.0, deadlines: float = 0.0, once: bool = False,

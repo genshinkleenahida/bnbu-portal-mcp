@@ -7,11 +7,17 @@ import email
 import email.policy
 import json
 import mimetypes
+import os
 import re
+import secrets
+import threading
+import time
+from copy import deepcopy
 from datetime import datetime, timedelta, timezone
 from email.message import EmailMessage
 from email.utils import formataddr, formatdate, getaddresses, make_msgid, parseaddr
 from pathlib import Path
+from typing import NamedTuple
 
 from ..client import fmt_time
 from .eas import (
@@ -19,11 +25,26 @@ from .eas import (
     Eas,
     MailError,
     MailNotConfigured,
+    _account_identity,
     get_credentials,
 )
 
 UTC8 = timezone(timedelta(hours=8))
 _client: Eas | None = None
+
+
+class _SendPreview(NamedTuple):
+    account: str
+    key: dict[str, str | tuple[str, ...]]
+    preview: dict
+    mime: bytes
+    expires_at: float
+
+
+_previews: dict[str, _SendPreview] = {}
+_preview_lock = threading.Lock()
+_PREVIEW_TTL = 600
+_MAX_PREVIEWS = 32
 
 
 def reset_client() -> None:
@@ -332,6 +353,30 @@ def mail_read(id: str, max_chars: int = 30000) -> dict:
     return {k: v for k, v in res.items() if v not in ("", None, []) or k == "body"}
 
 
+def _open_windows_exclusive(path: str, flags: int) -> int:
+    """Create a file exclusively without following a reparse point at its name."""
+    import ctypes
+    import msvcrt
+    from ctypes import wintypes
+
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    create_file = kernel.CreateFileW
+    create_file.argtypes = (wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, wintypes.LPVOID,
+                            wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE)
+    create_file.restype = wintypes.HANDLE
+    generic_write, create_new, open_reparse_point = 0x40000000, 1, 0x00200000
+    handle = create_file(path, generic_write, 0, None, create_new, open_reparse_point, None)
+    if handle == ctypes.c_void_p(-1).value:
+        raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        return msvcrt.open_osfhandle(handle, flags & os.O_BINARY)
+    except BaseException:
+        kernel.CloseHandle.argtypes = (wintypes.HANDLE,)
+        kernel.CloseHandle(handle)
+        Path(path).unlink(missing_ok=True)
+        raise
+
+
 def mail_download_attachment(id: str, name: str, dest_dir: str = "") -> dict:
     """Save one attachment of a message. name is the file name from mail_read (case-insensitive; a unique substring works).
 
@@ -351,10 +396,21 @@ def mail_download_attachment(id: str, name: str, dest_dir: str = "") -> dict:
     dest.mkdir(parents=True, exist_ok=True)
     safe = safe_filename(a["name"])
     path, n = dest / safe, 1
-    while path.exists():
-        path = dest / f"{Path(safe).stem} ({n}){Path(safe).suffix}"
-        n += 1
-    path.write_bytes(data)
+    # On Windows, the CRT's exclusive mode can follow a dangling symlink.
+    opener = _open_windows_exclusive if os.name == "nt" else None
+    while True:
+        try:
+            fh = open(path, "xb", opener=opener)
+            break
+        except FileExistsError:
+            path = dest / f"{Path(safe).stem} ({n}){Path(safe).suffix}"
+            n += 1
+    try:
+        with fh:
+            fh.write(data)
+    except BaseException:
+        path.unlink(missing_ok=True)
+        raise
     return {"saved_to": str(path.resolve()), "bytes": len(data), "content_type": a["content_type"]}
 
 
@@ -419,13 +475,19 @@ def _confirmed(confirm) -> bool:
     return confirm is True
 
 
-def mail_send(to: list[str] | str | None = None, subject: str = "", body: str = "",
-              cc: list[str] | str | None = None, bcc: list[str] | str | None = None, reply_to_id: str = "",
-              attachments: list[str] | None = None, confirm: bool = False) -> dict:
+def _discard_expired_previews(now: float) -> None:
+    for token, snapshot in list(_previews.items()):
+        if snapshot.expires_at <= now:
+            del _previews[token]
+
+
+def mail_send(to: list[str] | str | None = None, subject: str | None = None, body: str | None = None,
+              cc: list[str] | str | None = None, bcc: list[str] | str | None = None, reply_to_id: str | None = None,
+              attachments: list[str] | None = None, confirm: bool = False, preview_id: str = "") -> dict:
     """Prepare a message and send it only when confirm=true, after the user has approved the preview.
 
     AI clients must show the returned preview (recipients, subject, body, attachments, threading) to the user
-    and call mail_send again with the same arguments and confirm=true only after the user explicitly approves.
+    and call mail_send again with preview_id and confirm=true only after the user explicitly approves.
     Without confirm=true nothing is sent.
 
     Plain text, from the logged-in mailbox, with a copy saved in Sent. to, cc and bcc are addresses (a list or a
@@ -433,7 +495,47 @@ def mail_send(to: list[str] | str | None = None, subject: str = "", body: str = 
     a Re: subject, and the original text quoted under the body; if to is empty the reply goes to the original sender.
     attachments are local file paths."""
     c = client()
-    to_l, cc_l, bcc_l = _addrs(to), _addrs(cc), _addrs(bcc)
+    account = _account_identity(c.user, c.host)
+    confirmed = _confirmed(confirm)
+    snapshot = None
+    if confirmed and preview_id:
+        with _preview_lock:
+            _discard_expired_previews(time.monotonic())
+            snapshot = _previews.pop(preview_id, None)
+        if snapshot is None:
+            raise MailError("Mail preview is unknown, expired, or already used. Request a new preview.")
+        if snapshot.account != account:
+            raise MailError("This mail preview belongs to a different mailbox.")
+
+    given = {"to": None if to is None else tuple(_addrs(to)),
+             "cc": None if cc is None else tuple(_addrs(cc)),
+             "bcc": None if bcc is None else tuple(_addrs(bcc)),
+             "subject": subject, "body": body, "reply_to_id": reply_to_id,
+             "attachments": None if attachments is None else
+             tuple(str(Path(p).expanduser().absolute()) for p in attachments)}
+    key = {"to": (), "cc": (), "bcc": (), "subject": "", "body": "", "reply_to_id": "", "attachments": ()}
+    key.update({name: value for name, value in given.items() if value is not None})
+    if snapshot is not None:
+        # A reply preview can fill in a recipient, subject and quoted body.
+        rendered = {"to": tuple(snapshot.preview["to"]), "subject": snapshot.preview["subject"],
+                    "body": snapshot.preview["body"]}
+        for name, value in given.items():
+            if value is not None and value != snapshot.key[name] and value != rendered.get(name):
+                raise MailError(f"The {name} differs from the approved mail preview. Request a new preview.")
+    elif confirmed:
+        with _preview_lock:
+            _discard_expired_previews(time.monotonic())
+            for token in reversed(_previews):
+                candidate = _previews[token]
+                if candidate.account == account and candidate.key == key:
+                    snapshot = _previews.pop(token)
+                    break
+    if snapshot is not None:
+        c.send_mime(snapshot.mime)
+        return {"sent": True, "preview": snapshot.preview, "note": "Sent."}
+
+    to_l, cc_l, bcc_l = list(key["to"]), list(key["cc"]), list(key["bcc"])
+    subject, body = key["subject"], key["body"]
     irt = refs = None
     if reply_to_id:
         fid, sid = split_id(reply_to_id)
@@ -455,24 +557,36 @@ def mail_send(to: list[str] | str | None = None, subject: str = "", body: str = 
         body = f"{body}\n\nOn {when} (UTC+8), {orig['From']} wrote:\n{quoted}\n"
     if not to_l:
         raise MailError("No recipients.")
-    msg = build_message(c.user, to_l, cc_l, bcc_l, subject, body, attachments, irt, refs)
+    msg = build_message(c.user, to_l, cc_l, bcc_l, subject, body, list(key["attachments"]), irt, refs)
     mime = msg.as_bytes()
-    files = []
-    for p in attachments or []:
-        path = Path(p).expanduser()
-        files.append({"name": path.name, "bytes": path.stat().st_size})
+    files = [{"name": a["name"], "bytes": a["size"]} for a in attachments_of(msg)]
     preview = {"from": c.user, "to": to_l, "cc": cc_l, "bcc": bcc_l, "subject": subject, "body": body,
                "attachments": files, "threading": {"in_reply_to": str(msg["In-Reply-To"] or ""),
                                                    "references": str(msg["References"] or "")},
                "save_in_sent": True, "mime_bytes": len(mime)}
     if reply_to_id:
         preview["reply_to_id"] = reply_to_id
-    if not _confirmed(confirm):
-        return {"sent": False, "confirm_required": True, "preview": preview,
+    if not confirmed:
+        token = secrets.token_urlsafe(24)
+        with _preview_lock:
+            now = time.monotonic()
+            _discard_expired_previews(now)
+            if len(_previews) >= _MAX_PREVIEWS:
+                del _previews[next(iter(_previews))]
+            _previews[token] = _SendPreview(account, key, deepcopy(preview), mime, now + _PREVIEW_TTL)
+        return {"sent": False, "confirm_required": True, "preview_id": token, "preview": preview,
                 "note": "Not sent. Show this preview to the user. Send only after they approve, by calling "
-                        "mail_send again with the same arguments and confirm=true."}
+                        "mail_send with preview_id and confirm=true."}
     c.send_mime(mime)
     return {"sent": True, "preview": preview, "note": "Sent."}
+
+
+def _cli_mail_send(to: list[str] | str | None = None, subject: str = "", body: str = "",
+                   cc: list[str] | str | None = None, bcc: list[str] | str | None = None, reply_to_id: str = "",
+                   attachments: list[str] | None = None, confirm: bool = False) -> dict:
+    """Prepare a message and send it after reviewing the preview and passing --confirm."""
+    # The CLI derives flag types from these defaults and runs in a separate process.
+    return mail_send(to, subject, body, cc, bcc, reply_to_id, attachments, confirm)
 
 
 def mail_sync(full: bool = False) -> dict:
@@ -482,7 +596,9 @@ def mail_sync(full: bool = False) -> dict:
     and downloads its whole history. This can take a while and stores message text on this computer."""
     c = client()
     result = c.sync_mailbox(full=full, max_age=0)
-    result["coverage"] = _coverage({f["window"] for f in result["folders"]})
+    folders = result["folders"]
+    result["coverage"] = ("partial (some folders failed to sync)" if any("error" in f for f in folders)
+                          else _coverage({f["window"] for f in folders}))
     return result
 
 
@@ -507,4 +623,4 @@ def inbox_for_notices(c: Eas | None = None) -> list[dict]:
 
 TOOLS = [mail_list_folders, mail_list, mail_search, mail_read, mail_download_attachment, mail_send, mail_sync]
 COMMANDS = [(mail_sync, "sync"), (mail_list_folders, "folders"), (mail_list, "list"), (mail_search, "search"),
-            (mail_read, "read"), (mail_download_attachment, "download"), (mail_send, "send")]
+            (mail_read, "read"), (mail_download_attachment, "download"), (_cli_mail_send, "send")]

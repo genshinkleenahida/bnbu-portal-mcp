@@ -1,6 +1,7 @@
 """Per-account reminder claims, scan checkpoints and pending desktop notifications."""
 import os
 import sqlite3
+import time
 from collections.abc import Callable, Iterable, Iterator
 from contextlib import closing, contextmanager
 
@@ -9,6 +10,7 @@ from .client import config_dir
 
 _DAY = 86400
 _KEEP_DAYS = 120
+OUTBOX_LEASE_SECONDS = 60.0
 
 
 @contextmanager
@@ -40,7 +42,10 @@ def _transaction(write: bool) -> Iterator[sqlite3.Connection | None]:
                        "last_visible REAL NOT NULL, PRIMARY KEY (scope, source, item_key))")
             db.execute("CREATE TABLE outbox (id INTEGER PRIMARY KEY AUTOINCREMENT, scope TEXT NOT NULL, "
                        "source TEXT NOT NULL, item_key TEXT NOT NULL, title TEXT NOT NULL, "
+                       "claimed_until REAL NOT NULL DEFAULT 0, "
                        "UNIQUE (scope, source, item_key))")
+        elif write and not any(row[1] == "claimed_until" for row in db.execute("PRAGMA table_info(outbox)")):
+            db.execute("ALTER TABLE outbox ADD COLUMN claimed_until REAL NOT NULL DEFAULT 0")
         yield db
 
 
@@ -120,9 +125,35 @@ def pending(scopes: Iterable[str]) -> list[tuple[int, str]]:
         return db.execute(f"SELECT id, title FROM outbox WHERE scope IN ({placeholders}) ORDER BY id", scopes).fetchall()
 
 
-def ack(ids: Iterable[int]) -> None:
+def claim_pending(scopes: Iterable[str], now: float | None = None,
+                  lease_seconds: float = OUTBOX_LEASE_SECONDS) -> list[tuple[int, str]]:
+    """Lease available desktop notifications so concurrent watchers cannot deliver the same batch."""
+    scopes = tuple(set(scopes))
+    if not scopes:
+        return []
+    placeholders = ",".join("?" for _ in scopes)
+    with _transaction(True) as db:
+        now = time.time() if now is None else now
+        rows = db.execute(f"SELECT id, title FROM outbox WHERE scope IN ({placeholders}) "
+                          "AND claimed_until<=? ORDER BY id", (*scopes, now)).fetchall()
+        db.executemany("UPDATE outbox SET claimed_until=? WHERE id=?",
+                       ((now + lease_seconds, row_id) for row_id, _ in rows))
+        return rows
+
+
+def ack(ids: Iterable[int], *, claimed_until: float | None = None) -> None:
     """Remove only the entries actually handed off to the desktop command."""
     ids = tuple(ids)
     if ids:
         with _transaction(True) as db:
-            db.executemany("DELETE FROM outbox WHERE id=?", ((i,) for i in ids))
+            db.executemany("DELETE FROM outbox WHERE id=? AND (? IS NULL OR claimed_until=?)",
+                           ((i, claimed_until, claimed_until) for i in ids))
+
+
+def release(ids: Iterable[int], *, claimed_until: float | None = None) -> None:
+    """Make a failed delivery available again, unless another watcher has reclaimed it."""
+    ids = tuple(ids)
+    if ids:
+        with _transaction(True) as db:
+            db.executemany("UPDATE outbox SET claimed_until=0 WHERE id=? AND (? IS NULL OR claimed_until=?)",
+                           ((i, claimed_until, claimed_until) for i in ids))
