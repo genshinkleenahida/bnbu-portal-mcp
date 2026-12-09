@@ -236,9 +236,11 @@ class Eas:
             finally:
                 self._lock_depth -= 1
                 if self._lock_depth == 0 and self._lock_fh is not None:
-                    _unlock_file(self._lock_fh)
-                    self._lock_fh.close()
-                    self._lock_fh = None
+                    fh, self._lock_fh = self._lock_fh, None
+                    try:
+                        _unlock_file(fh)
+                    finally:
+                        fh.close()
 
     def _meta(self, k: str, v: str | None = None, commit: bool = True) -> str | None:
         if v is None:
@@ -319,6 +321,9 @@ class Eas:
             key = "0"  # Keep the stored key until the replacement snapshot succeeds.
         if status != "1":
             raise MailError(f"FolderSync status {status}")
+        next_key = root.text("SyncKey", "").strip()
+        if not next_key:
+            raise MailError("FolderSync returned no SyncKey.")
         ch = root.find("Changes")
         seen = []
         with self.db:
@@ -341,7 +346,7 @@ class Eas:
                     stale = self.db.execute("SELECT id FROM folders").fetchall()
                 for (fid,) in stale:
                     self._drop_folder(fid)
-            self._meta("folder_key", root.text("SyncKey"), commit=False)
+            self._meta("folder_key", next_key, commit=False)
 
     def _drop_folder(self, fid: str) -> None:
         self.db.execute("DELETE FROM messages WHERE folder=?", (fid,))
@@ -373,7 +378,8 @@ class Eas:
         raise MailError(f"Unknown folder {name!r}. Available: {[f['name'] for f in mail]}")
 
     def window_of(self, fid: str) -> str:
-        row = self.db.execute("SELECT window FROM folders WHERE id=?", (fid,)).fetchone()
+        """Return the coverage window only when the latest sync completed."""
+        row = self.db.execute("SELECT window FROM folders WHERE id=? AND complete=1", (fid,)).fetchone()
         return row[0] if row and row[0] else ""
 
     def _sync_request(self, key: str, fid: str, window: int, filter_type: str) -> Node:
@@ -394,7 +400,9 @@ class Eas:
         key = self.db.execute("SELECT synckey FROM folders WHERE id=?", (fid,)).fetchone()[0]
         root = self.post("Sync", self._sync_request(key, fid, 100, filter_type))
         if root is None:
-            return key == "0", False
+            if key == "0":
+                raise MailError(f"Sync returned an empty response for folder {fid}.")
+            return False, False
         colls = root.find("Collections")
         coll = colls.find("Collection") if colls is not None else None
         if coll is None:
@@ -410,14 +418,17 @@ class Eas:
             raise _Restart(status)
         if status != "1":
             raise MailError(f"Sync status {status} for folder {fid}")
+        next_key = coll.text("SyncKey", "").strip()
+        if not next_key:
+            raise MailError(f"Sync returned no SyncKey for folder {fid}.")
         with self.db:
             self._apply(fid, coll.find("Commands"))
-            self.db.execute("UPDATE folders SET synckey=?, synced_at=? WHERE id=?", (coll.text("SyncKey"), time.time(), fid))
+            self.db.execute("UPDATE folders SET synckey=? WHERE id=?", (next_key, fid))
         return key == "0", coll.find("MoreAvailable") is not None
 
     def _run(self, fid: str, filter_type: str, window: str) -> None:
         with self.db:
-            self.db.execute("UPDATE folders SET window=? WHERE id=?", (window, fid))
+            self.db.execute("UPDATE folders SET window=?, complete=0 WHERE id=?", (window, fid))
         restarts = 0
         while True:
             try:

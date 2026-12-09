@@ -10,7 +10,7 @@
 
 - **课程**：列出你已选的所有课程
 - **课件**：查看每门课的内容和文件，并下载到本地
-- **作业**：列出作业，查看提交状态
+- **作业**：列出作业，查看提交和评分状态。网页模式下，`submission_status` 还会返回说明（`intro`）、截止日期（`due`）和附件（`attachments`）
 - **截止日期**：按时间从近到远列出即将到期的作业
 - **MIS**：查看课表、成绩和 GPA（只读）
 - **请假（Leave Application）**：查看你的请假记录和审批进度，以及请假表单需要填哪些项（只读，不能代你提交）
@@ -18,14 +18,14 @@
 - **新通知提醒**：只显示你还没看过的新通知（`portal-mcp new-notices`）；`portal-mcp watch` 会定时检查并弹出桌面通知（Windows / macOS / Linux），可加 `--deadlines 24`（小时） 提醒临近的截止日期。学校邮箱登录后，新邮件也会一起提醒，可用 `--mail-from @bnbu.edu.cn` 只提醒这个域名（或发件人里的一段文字）。已读记录只保存在本机配置目录
 - **学校邮箱**：读取北师港浸大腾讯企业邮（文件夹、列表、搜索、读信、附件、发信）。走 Exchange ActiveSync（HTTPS），不走常被封的 IMAP/SMTP。搜索在本机缓存里进行。发信可用，但必须先给出预览，确认后才会真正发出
 - **教学评估（MIS）**：查看待评估的课程（只读；没有开放时就是空列表）
-- **提交作业**：一次上传一个或多个文件，存成同一份草稿，然后提交评分。例如 `portal-mcp upload-and-save-submission 123 a.pdf b.docx`（MCP 参数：`assignid`、`file_paths`）
-- **填写教学评估**：对待评估课程的每道评分题选最高档（评语默认留空）并提交。兴趣、出勤这类评分题会自动选最高档。非评分题（如授课语言）用 `answers` 指定选项，例如 `{"medium of instruction": "English"}`
+- **提交作业**：用 `portal-mcp upload-and-save-submission 123 a.pdf b.docx` 一次上传同一份作业的多个文件（MCP 参数为 `assignid` 和 `file_paths`）。允许草稿时可稍后提交评分。若作业关闭了草稿，Moodle 可能立即提交评分，结果会显示 `status="submitted"` 并给出提示
+- **填写教学评估**：`mis_evaluate` 为评分题选择最高档（包括兴趣和出勤），评语默认留空。遇到尚未填写的非评分题，会列出有效选项并暂缓提交。通过 `answers` 指定选项，例如 `{"medium of instruction": "English"}`
 
 ## 认证方式
 
 iSpace 的 Moodle **手机端 web service（moodle_mobile_app）关闭后**，本工具默认用网页表单登录（`/login/index.php`）拿到 `MoodleSession` 和 `sesskey`，再走 Moodle 网页 AJAX（`/lib/ajax/service.php`）和页面接口。
 
-若环境变量 `ISPACE_TOKEN` 仍可用，则走原来的 webservice REST。BNBU SSO、MIS、评教和学校邮箱逻辑不变。
+若设置了可用的 `ISPACE_TOKEN`，iSpace 会使用 webservice REST。
 
 作业的 `assignid` 在网页模式下是课程模块 id（`mod/assign/view.php?id=` 里的那个），与旧 mobile API 的 assignment 表 id 可能不同。
 
@@ -50,9 +50,9 @@ portal-mcp mail read "文件夹id:邮件id"
 portal-mcp mail send --to yourname@bnbu.edu.cn --subject "你好" --body "正文"
 ```
 
-`mail send` 不加 `--confirm` 只会检查并打印将要发出的内容（收件人、主题、正文、附件、回复线程），不会发送。你看过预览之后，再加上 `--confirm` 才会发出。MCP 工具 `mail_send` 一样：只有 `confirm=true` 才发送。助手应先把预览给你看，等你同意再发。回复会带上 In-Reply-To、References、`Re:` 和引用的原文。
+`mail send` 默认打印预览，包括收件人、主题、正文、附件和回复线程。看过预览后，用相同参数加 `--confirm` 重跑即可发送。使用 MCP 时，先调用 `mail_send` 获取预览和 `preview_id`。助手应展示预览，等你同意后，用同一个 `preview_id` 和 `confirm=true` 再调用一次，以发送已预览的邮件。回复会带上 In-Reply-To、References、`Re:` 和引用的原文。
 
-第一次同步大约最近 **90 天**。ActiveSync 没有刚好 90 天的选项，用的是协议里的「3 个月」。`portal-mcp mail sync --full`（工具里 `mail_sync` 的 `full=true`）会把整个邮箱下载到本机。这台服务器没有搜索命令，所以搜索只覆盖已经缓存的信。
+第一次同步大约最近 **90 天**，使用 ActiveSync 的三个月过滤器。`portal-mcp mail sync --full`（MCP 的 `mail_sync(full=true)`）会把整个邮箱下载到本机。若有非收件箱文件夹同步失败，结果会标记为部分完成，并在 `folders` 中列出错误。搜索覆盖本机已缓存的邮件。
 
 如果开了「安全登录」，网页登录密码不能用来同步。请到网页版邮箱生成**客户端专用密码**（设置 → 账号 → 客户端专用密码），用完整邮箱地址和这个专用密码登录。没有系统钥匙串时，可以用环境变量 `EXMAIL_USER` 和 `EXMAIL_PASSWORD`（可选 `EXMAIL_HOST`）。
 
@@ -91,7 +91,7 @@ Lets AI assistants (Claude, Cursor, Codex, etc.) read your courses, materials an
 
 - **Courses**: list your enrolled courses
 - **Materials**: browse each course's contents and download files
-- **Assignments**: list assignments and check submission status
+- **Assignments**: list assignments and check submission and grading status. In web mode, `submission_status` also returns `intro`, `due` and `attachments`
 - **Deadlines**: upcoming due dates, soonest first
 - **MIS**: class timetable, grades and GPA (read-only)
 - **Leave Application**: your leave requests with approval status, and the fields of the leave form (read-only; it never submits one for you)
@@ -99,14 +99,14 @@ Lets AI assistants (Claude, Cursor, Codex, etc.) read your courses, materials an
 - **New-notice reminders**: show only notices you haven't seen (`portal-mcp new-notices`); `portal-mcp watch` polls and pops up a desktop notification (Windows / macOS / Linux), and `--deadlines 24` (hours) also reminds you of upcoming due dates. With school mail logged in, new Inbox messages are included; `--mail-from @bnbu.edu.cn` limits that to one domain (or any substring of the sender). The seen-list is kept only in your local config folder
 - **School mail**: read BNBU Tencent Enterprise Mail (folders, list, search, read, attachments, send). Transport is Exchange ActiveSync over HTTPS, not IMAP/SMTP. Search runs on a local cache. Sending is available, but only after a preview and an explicit confirmation
 - **Teaching evaluation (MIS)**: lists the courses waiting to be evaluated (read-only; an empty list just means none is listed right now)
-- **Submitting**: upload one or more files into the same draft, then submit for grading. Example: `portal-mcp upload-and-save-submission 123 a.pdf b.docx` (MCP arguments: `assignid`, `file_paths`)
-- **Filling in evaluations**: submits the highest option for every rating question (comment left empty). Interest and attendance are rating scales and take the highest option. Non-rating questions (for example medium of instruction) are set with `answers`, such as `{"medium of instruction": "English"}`
+- **Submitting**: use `portal-mcp upload-and-save-submission 123 a.pdf b.docx` to upload files for one assignment (MCP arguments are `assignid` and `file_paths`). When drafts are enabled, you can submit for grading later. When drafts are disabled, Moodle may submit immediately and the result reports `status="submitted"` with a warning
+- **Filling in evaluations**: `mis_evaluate` selects the highest option for each rating question, including interest and attendance. The comment defaults to empty. For unanswered non-rating questions, it lists valid options and waits for `answers` such as `{"medium of instruction": "English"}` before submitting
 
 ### Auth
 
 After Moodle's **moodle_mobile_app** service is disabled, this tool signs in through the normal web login form (`/login/index.php`), keeps the `MoodleSession` cookie and `sesskey`, and uses Moodle's web AJAX (`/lib/ajax/service.php`) plus HTML pages.
 
-If `ISPACE_TOKEN` is set, the old webservice REST path is used. BNBU SSO, MIS, teaching evaluation, and school mail are unchanged.
+If `ISPACE_TOKEN` is set, iSpace uses webservice REST.
 
 In web mode, assignment `assignid` is the course-module id (`view.php?id=`), which may differ from the old mobile API's assignment-table id.
 
@@ -131,9 +131,9 @@ portal-mcp mail read "folder-id:message-id"
 portal-mcp mail send --to yourname@bnbu.edu.cn --subject "Hello" --body "Text"
 ```
 
-`mail send` without `--confirm` only checks the message and prints exactly what would go out (recipients, subject, body, attachments, reply threading). It does not send. Add `--confirm` after you have read that preview. The MCP tool `mail_send` works the same way: nothing is sent unless `confirm=true`. An assistant should show you the preview and send only after you approve. Replies keep In-Reply-To, References, `Re:`, and a quote of the original.
+`mail send` prints a preview by default, including recipients, subject, body, attachments and reply threading. After reviewing it, rerun the same command with `--confirm` to send. With MCP, first call `mail_send` for a preview and its `preview_id`. The assistant shows you the preview and waits for approval, then calls `mail_send` with that `preview_id` and `confirm=true` to send the previewed message. Replies keep In-Reply-To, References, `Re:`, and a quote of the original.
 
-The first sync covers about the last **90 days**. ActiveSync has no exact 90-day filter, so this uses the protocol's 3-month value. `portal-mcp mail sync --full` (tool: `mail_sync` with `full=true`) downloads the whole mailbox onto this computer. The server has no Search command, so search only covers mail already in the cache.
+The first sync covers about the last **90 days**, using the ActiveSync three-month filter. `portal-mcp mail sync --full` (MCP `mail_sync` with `full=true`) downloads the whole mailbox to this computer. If any non-Inbox folders fail, the result reports partial coverage and lists their errors under `folders`. Search uses the local cache.
 
 If secure login is enabled, the website password will not work. Create a **client-specific password** in the web mailbox (Settings → Account → client-specific password) and log in with your full address plus that password. Where there is no OS keychain, set `EXMAIL_USER` and `EXMAIL_PASSWORD` (optional `EXMAIL_HOST`).
 

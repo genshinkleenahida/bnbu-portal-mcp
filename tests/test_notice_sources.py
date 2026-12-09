@@ -1,3 +1,5 @@
+from threading import RLock
+
 import pytest
 
 from portal_mcp.client import ISpaceError
@@ -14,6 +16,9 @@ class Messages:
         self.calls = []
         self.fail = set()
         self.repeat = False
+        self._auth_lock = RLock()
+        self.session_generation = 0
+        self._read2_supported = None
 
     def userid(self):
         return 7

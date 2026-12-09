@@ -22,7 +22,8 @@ PUB = sm2._mul(PRIV, sm2.G)
 PUB_HEX = PUB[0].to_bytes(32, "big").hex() + PUB[1].to_bytes(32, "big").hex()
 SEC_A, SEC_B = "a" * 32, "b" * 32
 LOG = {"calls": [], "submitted": [], "saved": [], "uploads": [], "ajax": [], "next_itemid": 1}
-STATE = {"logged_in": False, "draft_itemid": 9001, "assign_status": "No submissions have been made yet"}
+STATE = {"logged_in": False, "draft_itemid": 9001, "assign_status": "No submissions have been made yet",
+         "ws_assign_status": "new"}
 
 
 def decrypt(h: str) -> str:
@@ -41,7 +42,8 @@ def moodle(fn: str, p: dict):
         "core_course_get_contents": [{"id": 1, "name": "General", "summary": "", "modules": []}],
         "mod_assign_get_assignments": {"courses": [{"id": 11, "fullname": "Course One", "assignments": [
             {"id": 99, "name": "Essay", "duedate": 2_000_000_000, "intro": "", "introattachments": []}]}]},
-        "mod_assign_get_submission_status": {"lastattempt": {"submission": {"status": "new", "plugins": []}}},
+        "mod_assign_get_submission_status": {
+            "lastattempt": {"submission": {"status": STATE["ws_assign_status"], "plugins": []}}},
         "mod_forum_get_forums_by_courses": [{"id": 31, "course": 11, "name": "Announcements"}],
         "mod_forum_get_forum_discussions": {"discussions": [{"id": 501, "discussion": 41, "name": "Midterm notice",
             "created": NOW - 3600, "userfullname": "Dr. T", "numreplies": 0, "message": "<p>Midterm on <b>6 Nov</b>, 16:00</p>"}]},
@@ -54,6 +56,7 @@ def moodle(fn: str, p: dict):
     }
     if fn in ("mod_assign_save_submission", "mod_assign_submit_for_grading"):
         LOG["saved"].append({"fn": fn, "itemid": p.get("plugindata[files_filemanager]")})
+        STATE["ws_assign_status"] = "draft" if fn == "mod_assign_save_submission" else "submitted"
         return []
     return ws.get(fn, {"exception": "x", "errorcode": "accessexception", "message": "no such fn"})
 
@@ -333,7 +336,8 @@ def site(tmp_path, monkeypatch):
     for k in ("EXMAIL_USER", "EXMAIL_PASSWORD", "EXMAIL_HOST"):
         monkeypatch.delenv(k, raising=False)
     LOG.update(calls=[], submitted=[], saved=[], uploads=[], ajax=[], next_itemid=1)
-    STATE.update(logged_in=False, draft_itemid=9001, assign_status="No submissions have been made yet")
+    STATE.update(logged_in=False, draft_itemid=9001, assign_status="No submissions have been made yet",
+                 ws_assign_status="new")
     EVAL["open"] = True
     from portal_mcp import tools
     from portal_mcp.mail import tools as mail_tools

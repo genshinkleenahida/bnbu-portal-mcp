@@ -14,6 +14,16 @@ from .mail import tools as mail
 from .mail.eas import KEYRING_SERVICE as MAIL_KEYRING
 
 
+def _json_object(value: str) -> dict | None:
+    try:
+        parsed = json.loads(value)
+    except json.JSONDecodeError as e:
+        raise argparse.ArgumentTypeError(f"Invalid JSON: {e.msg}") from None
+    if parsed is not None and not isinstance(parsed, dict):
+        raise argparse.ArgumentTypeError("Expected a JSON object or null.")
+    return parsed
+
+
 def watch(interval: float = 30.0, deadlines: float = 0.0, once: bool = False, mail_from: str = "") -> None:
     """Poll for new notices and Inbox mail, print them and show a desktop notification.
 
@@ -36,7 +46,7 @@ def add_tool_command(sub, fn, name: str | None = None) -> None:
         elif "list" in str(prm.annotation):
             sp.add_argument(flag, nargs="*", type=kind)
         elif "dict" in str(prm.annotation):
-            sp.add_argument(flag, type=json.loads, default=d)
+            sp.add_argument(flag, type=_json_object, default=d)
         else:
             sp.add_argument(flag, type=type(d), default=d)
 
@@ -125,6 +135,12 @@ def _mail_logout() -> None:
 def main(argv=None) -> None:
     logging.getLogger("httpx").setLevel(logging.WARNING)
     logging.getLogger("httpcore").setLevel(logging.WARNING)
+    argv = sys.argv[1:] if argv is None else list(argv)
+    if argv and argv[0] != "serve":
+        for stream in (sys.stdout, sys.stderr):
+            reconfigure = getattr(stream, "reconfigure", None)
+            if reconfigure is not None:
+                reconfigure(encoding="utf-8", errors="replace")
     args = build_parser().parse_args(argv)
     try:
         if args.cmd in (None, "serve"):

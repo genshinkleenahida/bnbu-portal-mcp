@@ -7,7 +7,6 @@ import email
 import email.policy
 import json
 import mimetypes
-import os
 import re
 import secrets
 import threading
@@ -19,7 +18,8 @@ from email.utils import formataddr, formatdate, getaddresses, make_msgid, parsea
 from pathlib import Path
 from typing import NamedTuple
 
-from ..client import fmt_time
+from .._files import open_exclusive_binary, sanitize_filename
+from ..client import fmt_time, normalize_iso8601
 from .eas import (
     WINDOW_ALL,
     Eas,
@@ -77,7 +77,7 @@ def client() -> Eas:
 
 def parse_utc(s: str) -> datetime | None:
     try:
-        return datetime.fromisoformat((s or "").replace("Z", "+00:00")).astimezone(timezone.utc)
+        return datetime.fromisoformat(normalize_iso8601(s or "")).astimezone(timezone.utc)
     except (ValueError, AttributeError, TypeError):
         return None
 
@@ -98,7 +98,7 @@ def parse_since(since: str | None) -> str | None:
         d = datetime.now(timezone.utc) - timedelta(**{unit: n})
     else:
         try:
-            d = datetime.fromisoformat(s.replace("Z", "+00:00"))
+            d = datetime.fromisoformat(normalize_iso8601(s))
         except ValueError:
             raise MailError(f"Cannot parse since={since!r}. Use '2026-12-01', '2026-12-01 08:00', or '3d'.") from None
         if d.tzinfo is None:
@@ -208,10 +208,7 @@ def split_id(mid: str) -> tuple[str, str]:
 
 
 def safe_filename(name: str) -> str:
-    cleaned = re.sub(r'[\\/:*?"<>|\x00-\x1f]', "_", name or "").strip(" .")
-    if cleaned in ("", ".", ".."):
-        return "attachment"
-    return cleaned
+    return sanitize_filename(name, "attachment")
 
 
 def _coverage(windows: set[str]) -> str:
@@ -282,20 +279,22 @@ def mail_list(folder: str = "Inbox", limit: int = 20, since: str = "", unread_on
     folder is a name (Inbox, Sent, Drafts, Deleted, ...), an alias, or an id. since is '2026-12-01',
     '2026-12-01 08:00' (UTC+8), or '3d' / '12h' / '2w'. Use mail_read with the returned id for the full text."""
     c = client()
-    f = c.resolve_folder(folder)
-    c.sync_folder(f["id"])
-    q, args = "SELECT * FROM messages WHERE folder=?", [f["id"]]
-    s = parse_since(since)
-    if s:
-        q += " AND date_utc >= ?"
-        args.append(s)
-    if unread_only:
-        q += " AND is_read=0"
-    q += " ORDER BY date_utc DESC LIMIT ?"
-    args.append(max(1, min(int(limit), 200)))
-    rows = c.db.execute(q, args).fetchall()
+    with c.locked_account_cache():
+        f = c.resolve_folder(folder)
+        c.sync_folder(f["id"])
+        q, args = "SELECT * FROM messages WHERE folder=?", [f["id"]]
+        s = parse_since(since)
+        if s:
+            q += " AND date_utc >= ?"
+            args.append(s)
+        if unread_only:
+            q += " AND is_read=0"
+        q += " ORDER BY date_utc DESC LIMIT ?"
+        args.append(max(1, min(int(limit), 200)))
+        rows = c.db.execute(q, args).fetchall()
+        coverage = _coverage({c.window_of(f["id"])})
     return {"emails": [_row(r, {f["id"]: f["name"]}) for r in rows], "folder": f["name"],
-            "coverage": _coverage({c.window_of(f["id"])})}
+            "coverage": coverage}
 
 
 def mail_search(query: str, folder: str = "all", limit: int = 20, since: str = "") -> dict:
@@ -308,31 +307,33 @@ def mail_search(query: str, folder: str = "all", limit: int = 20, since: str = "
     terms = [a or b for a, b in re.findall(r'"([^"]+)"|(\S+)', query or "")]
     if not terms:
         raise MailError("Empty query.")
-    if folder.strip().lower() == "all":
-        folders = [f for f in c.mail_folders() if f["type"] != 4]
-    else:
-        folders = [c.resolve_folder(folder)]
-    if not folders:
-        return {"emails": [], "coverage": _coverage(set()), "query": query}
-    names = {f["id"]: f["name"] for f in folders}
-    for f in folders:
-        c.sync_folder(f["id"])
-    marks = ",".join("?" * len(folders))
-    q, args = f"SELECT * FROM messages WHERE folder IN ({marks})", [f["id"] for f in folders]
+    filters, params = "", []
     s = parse_since(since)
     if s:
-        q += " AND date_utc >= ?"
-        args.append(s)
+        filters += " AND date_utc >= ?"
+        params.append(s)
     for t in terms:
         like = "%" + t.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
-        q += (" AND (subject LIKE ? ESCAPE '\\' OR sender LIKE ? ESCAPE '\\' OR recipients LIKE ? ESCAPE '\\' "
-              "OR cc LIKE ? ESCAPE '\\' OR body LIKE ? ESCAPE '\\')")
-        args += [like] * 5
-    q += " ORDER BY date_utc DESC LIMIT ?"
-    args.append(max(1, min(int(limit), 100)))
-    rows = c.db.execute(q, args).fetchall()
+        filters += (" AND (subject LIKE ? ESCAPE '\\' OR sender LIKE ? ESCAPE '\\' OR recipients LIKE ? ESCAPE '\\' "
+                    "OR cc LIKE ? ESCAPE '\\' OR body LIKE ? ESCAPE '\\')")
+        params += [like] * 5
+    params.append(max(1, min(int(limit), 100)))
+    with c.locked_account_cache():
+        if folder.strip().lower() == "all":
+            folders = [f for f in c.mail_folders() if f["type"] != 4]
+        else:
+            folders = [c.resolve_folder(folder)]
+        if not folders:
+            return {"emails": [], "coverage": _coverage(set()), "query": query}
+        names = {f["id"]: f["name"] for f in folders}
+        for fid in names:
+            c.sync_folder(fid)
+        marks = ",".join("?" * len(folders))
+        q = f"SELECT * FROM messages WHERE folder IN ({marks}){filters} ORDER BY date_utc DESC LIMIT ?"
+        rows = c.db.execute(q, [*names, *params]).fetchall()
+        coverage = _coverage({c.window_of(fid) for fid in names})
     return {"emails": [_row(r, names, _snippet_around(r[10], terms)) for r in rows], "query": query,
-            "coverage": _coverage({c.window_of(f["id"]) for f in folders})}
+            "coverage": coverage}
 
 
 def mail_read(id: str, max_chars: int = 30000) -> dict:
@@ -351,30 +352,6 @@ def mail_read(id: str, max_chars: int = 30000) -> dict:
     if len(body) > int(max_chars):
         res["body_truncated"] = True
     return {k: v for k, v in res.items() if v not in ("", None, []) or k == "body"}
-
-
-def _open_windows_exclusive(path: str, flags: int) -> int:
-    """Create a file exclusively without following a reparse point at its name."""
-    import ctypes
-    import msvcrt
-    from ctypes import wintypes
-
-    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
-    create_file = kernel.CreateFileW
-    create_file.argtypes = (wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, wintypes.LPVOID,
-                            wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE)
-    create_file.restype = wintypes.HANDLE
-    generic_write, create_new, open_reparse_point = 0x40000000, 1, 0x00200000
-    handle = create_file(path, generic_write, 0, None, create_new, open_reparse_point, None)
-    if handle == ctypes.c_void_p(-1).value:
-        raise ctypes.WinError(ctypes.get_last_error())
-    try:
-        return msvcrt.open_osfhandle(handle, flags & os.O_BINARY)
-    except BaseException:
-        kernel.CloseHandle.argtypes = (wintypes.HANDLE,)
-        kernel.CloseHandle(handle)
-        Path(path).unlink(missing_ok=True)
-        raise
 
 
 def mail_download_attachment(id: str, name: str, dest_dir: str = "") -> dict:
@@ -396,11 +373,9 @@ def mail_download_attachment(id: str, name: str, dest_dir: str = "") -> dict:
     dest.mkdir(parents=True, exist_ok=True)
     safe = safe_filename(a["name"])
     path, n = dest / safe, 1
-    # On Windows, the CRT's exclusive mode can follow a dangling symlink.
-    opener = _open_windows_exclusive if os.name == "nt" else None
     while True:
         try:
-            fh = open(path, "xb", opener=opener)
+            fh = open_exclusive_binary(path)
             break
         except FileExistsError:
             path = dest / f"{Path(safe).stem} ({n}){Path(safe).suffix}"
@@ -586,14 +561,19 @@ def _cli_mail_send(to: list[str] | str | None = None, subject: str = "", body: s
                    attachments: list[str] | None = None, confirm: bool = False) -> dict:
     """Prepare a message and send it after reviewing the preview and passing --confirm."""
     # The CLI derives flag types from these defaults and runs in a separate process.
-    return mail_send(to, subject, body, cc, bcc, reply_to_id, attachments, confirm)
+    result = mail_send(to, subject, body, cc, bcc, reply_to_id, attachments, confirm)
+    if not result["sent"]:
+        result.pop("preview_id")
+        result["note"] = "Message preview. Review it, then rerun the same command with --confirm to send."
+    return result
 
 
 def mail_sync(full: bool = False) -> dict:
     """Download mail into the local cache. The default window is about 90 days; full=true downloads every message.
 
     Search and list only see cached mail. full=true restarts each folder that was previously limited to 90 days
-    and downloads its whole history. This can take a while and stores message text on this computer."""
+    and downloads its whole history. This can take a while and stores message text on this computer.
+    If some non-Inbox folders fail, coverage is partial and their errors appear in folders."""
     c = client()
     result = c.sync_mailbox(full=full, max_age=0)
     folders = result["folders"]

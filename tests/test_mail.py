@@ -10,7 +10,7 @@ import pytest
 
 from portal_mcp import cli, notices, tools
 from portal_mcp.mail import eas, tools as mail
-from portal_mcp.mail.eas import FILTER_90D, FILTER_ALL, WINDOW_90D, Eas, MailError
+from portal_mcp.mail.eas import FILTER_90D, FILTER_ALL, WINDOW_90D, WINDOW_ALL, Eas, MailError
 from portal_mcp.mail.wbxml import E, decode, encode
 from portal_mcp.server import build
 
@@ -337,6 +337,7 @@ def test_read_and_download_attachment(tmp_path):
     tricky["Date"] = formatdate(localtime=False)
     tricky["Message-ID"] = "<t@bnbu.edu.cn>"
     tricky.add_attachment(b"hello", maintype="application", subtype="octet-stream", filename="..")
+    tricky.add_attachment(b"reserved", maintype="application", subtype="octet-stream", filename="NUL")
     fake = FakeServer(mime=msg.as_bytes())
     mail.set_client(_client(tmp_path, fake))
     read = mail.mail_read("2:1")
@@ -349,6 +350,9 @@ def test_read_and_download_attachment(tmp_path):
     escaped = mail.mail_download_attachment("2:1", "..", dest_dir=str(tmp_path / "out2"))
     assert Path(escaped["saved_to"]).parent == (tmp_path / "out2").resolve()
     assert Path(escaped["saved_to"]).name == "attachment"
+    reserved = mail.mail_download_attachment("2:1", "NUL", dest_dir=str(tmp_path / "out2"))
+    assert Path(reserved["saved_to"]).name == "_NUL"
+    assert Path(reserved["saved_to"]).read_bytes() == b"reserved"
     with pytest.raises(MailError):
         mail.mail_download_attachment("2:1", "missing", dest_dir=str(tmp_path / "out"))
 
@@ -434,7 +438,53 @@ def test_cli_list_search_and_send_preview(site, capsys, tmp_path):
     cli.main(["mail", "send", "--to", "teacher@bnbu.edu.cn", "--subject", "Hi", "--body", "Hello"])
     preview = json.loads(capsys.readouterr().out)
     assert preview["sent"] is False and preview["preview"]["body"] == "Hello"
+    assert "preview_id" not in preview and "--confirm" in preview["note"] and "--preview-id" not in preview["note"]
     assert preview["preview"]["to"] == ["teacher@bnbu.edu.cn"] and PW not in json.dumps(preview)
+
+
+def test_sync_mailbox_reports_partial_for_non_inbox_failure(tmp_path):
+    class PartialServer(FakeServer):
+        def handler(self, request):
+            if request.url.params["Cmd"] == "Sync":
+                coll = decode(request.content).find("Collections").find("Collection")
+                if coll.text("CollectionId") == "5":
+                    return httpx.Response(500)
+            return super().handler(request)
+
+    c = _client(tmp_path, PartialServer())
+    mail.set_client(c)
+    result = mail.mail_sync(full=True)
+    assert result["coverage"].startswith("partial")
+    folders = {row["name"]: row for row in result["folders"]}
+    assert folders["Inbox"]["window"] == WINDOW_ALL and folders["Inbox"]["messages"] == 1
+    assert "HTTP 500" in folders["Sent"]["error"]
+    assert folders["Sent"]["window"] == "" and folders["Deleted"]["window"] == WINDOW_ALL
+
+
+def test_mail_list_and_search_keep_sync_and_read_under_account_lock(tmp_path, monkeypatch):
+    c = _client(tmp_path, FakeServer())
+    mail.set_client(c)
+    sync = c.sync_folder
+    statements = []
+
+    def checked_sync(fid):
+        assert c._lock_depth == 1
+        return sync(fid)
+
+    def trace(statement):
+        if statement.startswith(("SELECT * FROM messages", "SELECT window FROM folders")):
+            statements.append((statement, c._lock_depth))
+
+    monkeypatch.setattr(c, "sync_folder", checked_sync)
+    c.db.set_trace_callback(trace)
+    try:
+        assert mail.mail_list()["emails"]
+        assert mail.mail_search("hello")["emails"]
+    finally:
+        c.db.set_trace_callback(None)
+    assert sum(statement.startswith("SELECT * FROM messages") for statement, _ in statements) == 2
+    assert sum(statement.startswith("SELECT window FROM folders") for statement, _ in statements) == 3
+    assert all(depth == 1 for _, depth in statements)
 
 
 def test_credentials_env_and_mail_login_logout(monkeypatch, capsys):

@@ -42,7 +42,7 @@ def list_assignments(courseids: list[int] | None = None) -> list[dict]:
 
 
 def submission_status(assignid: int) -> dict:
-    """Submission and grading status of one assignment."""
+    """Submission and grading status. Web mode takes a course-module id and includes intro, due and attachments."""
     return client().submission_status(assignid)
 
 
@@ -62,7 +62,9 @@ def announcements(courseids: list[int] | None = None, per_forum: int = 20, max_c
 
 
 def course_text(courseids: list[int] | None = None, max_chars: int = 2000) -> list[dict]:
-    """Text on course pages: section summaries, labels, pages, activity descriptions (exam time/scope often live here)."""
+    """Section summaries, labels, Moodle pages and activity descriptions as plain text.
+
+    Defaults to all enrolled courses. max_chars limits each item (0 means unlimited)."""
     return textinfo.course_text(client(), courseids, max_chars)
 
 
@@ -128,7 +130,10 @@ def leave_form() -> dict:
 
 # ---- write tools ----
 def upload_and_save_submission(assignid: int, file_paths: list[str]) -> dict:
-    """Save one or more local files as a single submission draft (not yet submitted for grading)."""
+    """Upload local files as one assignment submission and report its status.
+
+    Moodle may submit immediately when drafts are disabled. In that case the result reports status='submitted'
+    and includes a warning."""
     paths = [Path(p).expanduser() for p in file_paths]
     for p in paths:
         if not p.is_file():
@@ -162,7 +167,10 @@ def _evaluate(course: str | None, comment: str, answers: dict | None = None) -> 
 
 
 def mis_evaluate(course: str, comment: str = "", answers: dict | None = None) -> dict:
-    """Fill in the MIS evaluation of ONE course (name, instructor or section id) with the highest option for every rating question. Optional `answers` maps a question (full text or a unique substring) to an option label, for questions that are not rating scales (e.g. {"medium of instruction": "English"}). Interest and attendance are rating scales and are filled with the highest option."""
+    """Fill in the MIS evaluation of one course (name, instructor or section id) with the highest rating options.
+
+    For non-rating questions, the result lists valid options until supplied through answers. Map the full question
+    text or a unique substring to an option label, such as {"medium of instruction": "English"}."""
     return _evaluate(course, comment, answers)
 
 

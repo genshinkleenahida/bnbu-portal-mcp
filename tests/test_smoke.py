@@ -126,12 +126,17 @@ def test_evaluate_submits(site):
     assert tools.mis_evaluate_all(answers={"medium of instruction": "English"})["results"][0]["submitted"] and len(LOG["submitted"]) == 2
 
 
-def test_ispace_token_keeps_webservice_path(site, monkeypatch):
+def test_ispace_token_keeps_webservice_path(site, monkeypatch, tmp_path):
     monkeypatch.setenv("ISPACE_TOKEN", TOKEN)
     from portal_mcp import tools as toolmod
     toolmod._client = None
+    path = tmp_path / "report.txt"
+    path.write_text("report", encoding="utf-8")
+    saved = tools.upload_and_save_submission(99, [str(path)])
+    assert saved["saved"] and saved["status"] == "draft"
     assert tools.submit_for_grading(99)["submitted"]
-    assert LOG["saved"] == [{"fn": "mod_assign_submit_for_grading", "itemid": None}]
+    assert tools.submission_status(99)["status"] == "submitted"
+    assert [row["fn"] for row in LOG["saved"]] == ["mod_assign_save_submission", "mod_assign_submit_for_grading"]
     assert tools.site_info()["auth"] == "token"
     assert STATE["logged_in"] is False
 

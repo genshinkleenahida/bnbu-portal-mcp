@@ -8,7 +8,7 @@ from urllib.parse import quote, urljoin, urlsplit
 import httpx
 
 from . import html_parse, sm2
-from .client import ISpaceError, _origin, get_credentials
+from .client import ISpaceError, _GET_REDIRECTS, _REDIRECTS, _origin, get_credentials
 
 # SSO application id, then the display-name prefix used when the id is not in the list
 APPS = {"mis": ("3bvkl8pks1ki04nirus0g", "mis_2006"), "oa": ("na3j8azrv30vamqac8yg", "portal")}
@@ -20,37 +20,44 @@ def _text(s) -> str:
 
 
 class _Tables(HTMLParser):
-    """Every <table> as a list of rows; a row is a list of cell texts (<br> becomes a newline)."""
+    """Every table as rows of (tag, text) cells, with separate state for nested tables."""
 
     def __init__(self, page):
         super().__init__(convert_charrefs=True)
-        self.tables, self._stack, self._row, self._cell = [], [], None, None
+        self.tables, self._stack = [], []
         self.feed(page)
+        self.close()
 
     def handle_starttag(self, tag, attrs):
         if tag == "table":
-            self._stack.append([])
-        elif tag == "tr" and self._stack:
-            self._row = []
-        elif tag in ("td", "th") and self._row is not None:
-            self._cell = []
-        elif tag == "br" and self._cell is not None:
-            self._cell.append("\n")
+            self._stack.append(([], None, None))
+        elif self._stack:
+            table, row, cell = self._stack[-1]
+            if tag == "tr":
+                self._stack[-1] = (table, [], None)
+            elif tag in ("td", "th") and row is not None:
+                self._stack[-1] = (table, row, [])
+            elif tag == "br" and cell is not None:
+                cell.append("\n")
 
     def handle_endtag(self, tag):
-        if tag in ("td", "th") and self._cell is not None and self._row is not None:
-            lines = (re.sub(r"[ \t\r\u3000\xa0]+", " ", x).strip() for x in "".join(self._cell).split("\n"))
-            self._row.append((tag, "\n".join(x for x in lines if x)))
-            self._cell = None
-        elif tag == "tr" and self._row is not None and self._stack:
-            self._stack[-1].append(self._row)
-            self._row = None
-        elif tag == "table" and self._stack:
-            self.tables.append(self._stack.pop())
+        if not self._stack:
+            return
+        table, row, cell = self._stack[-1]
+        if tag in ("td", "th") and cell is not None:
+            lines = (re.sub(r"[ \t\r\u3000\xa0]+", " ", x).strip() for x in "".join(cell).split("\n"))
+            row.append((tag, "\n".join(x for x in lines if x)))
+            self._stack[-1] = (table, row, None)
+        elif tag == "tr" and row is not None:
+            table.append(row)
+            self._stack[-1] = (table, None, None)
+        elif tag == "table":
+            self._stack.pop()
+            self.tables.append(table)
 
     def handle_data(self, data):
-        if self._cell is not None:
-            self._cell.append(data)
+        if self._stack and self._stack[-1][2] is not None:
+            self._stack[-1][2].append(data)
 
 
 def _options(page: str, **attrs: str) -> list[dict]:
@@ -59,12 +66,21 @@ def _options(page: str, **attrs: str) -> list[dict]:
 
 class Portal:
     def __init__(self) -> None:
-        self.http = httpx.Client(timeout=60, follow_redirects=True, transport=httpx.HTTPTransport(retries=2))
+        self.http = httpx.Client(timeout=60, follow_redirects=False, transport=httpx.HTTPTransport(retries=2))
         env = os.environ.get
         self.url = {"sso": env("ISPACE_SSO_URL", "https://sso.bnbu.edu.cn").rstrip("/"),
                     "mis": env("ISPACE_MIS_URL", "https://mis.bnbu.edu.cn").rstrip("/"),
                     "oa": env("ISPACE_OA_URL", "https://portal.bnbu.edu.cn").rstrip("/")}
         self.signed_in, self.ready = False, set()
+
+    def _allowed_url(self, url: str) -> bool:
+        origin = _origin(url)
+        if origin is None:
+            return False
+        origins = {_origin(base) for base in self.url.values()}
+        return origin in origins or (
+            origin[0] == "https" and origin[1].endswith(".bnbu.edu.cn") and origin[2] == 443
+            and all(o and o[0] == "https" and o[1].endswith(".bnbu.edu.cn") for o in origins))
 
     # ---- single sign-on (the password is SM2-encrypted exactly like the web form does) ----
     def _sso_login(self) -> None:
@@ -101,14 +117,8 @@ class Portal:
         if isinstance(acct, dict):
             acct = acct.get("name") or acct.get("accountName")
         url = f"{sso}/auth/sso/login/{quote(str(chosen['url']), safe='')}?accountName={quote(str(acct), safe='')}"
-        origins = {_origin(base) for base in self.url.values()}
-        allow_campus = all(origin and origin[0] == "https" and origin[1].endswith(".bnbu.edu.cn")
-                           for origin in origins)
         for _ in range(12):
-            origin = _origin(url)
-            if not origin or (origin not in origins and not (
-                    allow_campus and origin[0] == "https" and origin[1].endswith(".bnbu.edu.cn")
-                    and origin[2] == 443)):
+            if not self._allowed_url(url):
                 raise ISpaceError("Single sign-on redirected to an untrusted origin.")
             try:
                 r = self.http.get(url, follow_redirects=False)
@@ -131,9 +141,12 @@ class Portal:
             if not location:
                 raise ISpaceError(f"Single sign-on could not open {app.upper()} (HTTP {r.status_code}).")
             try:
-                url = urljoin(str(r.url), location)
+                next_url = urljoin(str(r.url), location)
             except ValueError:
                 raise ISpaceError("Single sign-on redirected to an untrusted origin.") from None
+            if r.url.scheme == "https" and urlsplit(next_url).scheme == "http":
+                raise ISpaceError("Single sign-on redirected to an untrusted origin.")
+            url = next_url
         raise ISpaceError("Single sign-on redirected too many times.")
 
     def _ensure(self, app: str) -> None:
@@ -178,18 +191,45 @@ class Portal:
 
     def _send(self, app: str, path: str, **kw) -> httpx.Response:
         """GET (or POST when data= is given) with one automatic re-login if the session has expired."""
+        method = "POST" if "data" in kw else "GET"
+        url = self.url[app] + path
+        if not self._allowed_url(url) or _origin(url) != _origin(self.url[app]):
+            raise ISpaceError(f"{app.upper()} request points to an untrusted origin.")
+        redirects_left = 10
         for retry in (True, False):
             self._ensure(app)
-            try:
-                r = self.http.request("POST" if "data" in kw else "GET", self.url[app] + path, **kw)
-            except httpx.HTTPError as e:
-                raise ISpaceError(f"{app.upper()} request failed ({type(e).__name__}).") from None
-            expired = self._expired(app, r)
-            if expired and retry:
+            while True:
+                try:
+                    r = self.http.request(method, url, follow_redirects=False, **kw)
+                except (httpx.HTTPError, httpx.InvalidURL) as e:
+                    raise ISpaceError(f"{app.upper()} request failed ({type(e).__name__}).") from None
+                expired = self._expired(app, r)
+                location = r.headers.get("Location")
+                if r.status_code not in _REDIRECTS or not location:
+                    break
+                try:
+                    next_url = urljoin(str(r.url), location)
+                except ValueError:
+                    next_url = ""
+                if (not self._allowed_url(next_url)
+                        or r.url.scheme == "https" and urlsplit(next_url).scheme == "http"):
+                    raise ISpaceError(f"{app.upper()} redirected to an untrusted origin.")
+                if expired:
+                    break
+                if _origin(next_url) != _origin(str(r.url)):
+                    raise ISpaceError(f"{app.upper()} redirected to an untrusted origin.")
+                if method == "POST" and r.status_code not in _GET_REDIRECTS:
+                    raise ISpaceError(f"{app.upper()} refused to replay a redirected POST (HTTP {r.status_code}).")
+                if not redirects_left:
+                    raise ISpaceError(f"{app.upper()} redirected too many times.")
+                redirects_left -= 1
+                method, url, kw = "GET", next_url, {}
+            if expired:
                 self.signed_in = False
                 self.ready.clear()
-                continue
-            if expired or r.status_code >= 400:
+                if retry and not (method == "POST" and r.is_redirect):
+                    continue
+            if expired or not r.is_success:
                 raise ISpaceError(f"{app.upper()} refused the request (HTTP {r.status_code}); the page may not be "
                                   "available for this account.")
             return r

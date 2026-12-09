@@ -1,10 +1,15 @@
 import os
+import sqlite3
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
+from pathlib import Path
 from threading import Barrier
+from types import SimpleNamespace
 
 import pytest
 
-from portal_mcp.notice_state import ack, scan_since, pending, process
+from portal_mcp._files import open_exclusive_binary
+from portal_mcp.notice_state import _sqlite_uri, ack, scan_since, pending, process
 
 
 DAY = 86400
@@ -38,6 +43,46 @@ def test_preview_and_legacy_state(config):
     assert legacy.read_text(encoding="utf-8") == '{"seen":{"first":123}}'
     if os.name == "posix":
         assert (config / "notice_state.sqlite3").stat().st_mode & 0o077 == 0
+
+
+def test_sqlite_uses_wal_and_tightens_existing_permissions(config):
+    config.mkdir()
+    path = config / "notice_state.sqlite3"
+    with closing(sqlite3.connect(path)) as db:
+        assert db.execute("PRAGMA journal_mode").fetchone() == ("delete",)
+    if os.name == "posix":
+        config.chmod(0o755)
+        path.chmod(0o644)
+    process("A", "notice", [item("first")], NOW)
+    with closing(sqlite3.connect(path)) as db:
+        assert db.execute("PRAGMA journal_mode").fetchone() == ("wal",)
+    if os.name == "posix":
+        assert config.stat().st_mode & 0o777 == 0o700
+        assert path.stat().st_mode & 0o777 == 0o600
+
+
+def test_sqlite_unc_uri_encodes_path_and_uses_empty_authority():
+    if os.name == "nt":
+        path = Path(r"\\server\share\My # state\notice_state.sqlite3")
+    else:
+        path = SimpleNamespace(as_uri=lambda: "file://server/share/My%20%23%20state/notice_state.sqlite3")
+    assert _sqlite_uri(path, False) == "file://///server/share/My%20%23%20state/notice_state.sqlite3?mode=ro"
+
+
+def test_exclusive_create_and_db_init_reject_dangling_symlink(config):
+    config.mkdir()
+    link, target = config / "notice_state.sqlite3", config / "missing.sqlite3"
+    try:
+        link.symlink_to(target)
+    except OSError as exc:
+        if os.name == "nt" and exc.winerror == 1314:
+            pytest.skip("Creating Windows symlinks requires Developer Mode or SeCreateSymbolicLinkPrivilege")
+        raise
+    with pytest.raises(FileExistsError):
+        open_exclusive_binary(link)
+    with pytest.raises(OSError, match="symbolic link"):
+        process("A", "notice", [item("first")], NOW)
+    assert link.is_symlink() and not target.exists()
 
 
 def test_mail_baseline_and_filter_follow_account(config):

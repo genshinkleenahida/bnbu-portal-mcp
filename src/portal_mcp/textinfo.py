@@ -1,4 +1,5 @@
 """Plain-text information on iSpace: announcements, course page text, notifications, keyword search. Read-only."""
+import hashlib
 import re
 from concurrent.futures import ThreadPoolExecutor
 
@@ -199,45 +200,58 @@ def _message_row(m, read, max_chars):
             "text": html_to_text(m.get("fullmessagehtml") or m.get("fullmessage"))[:max_chars or None]}
 
 
-def _try_read2(c) -> bool:
-    version = getattr(c, "moodle_version", None)
-    # Older sites can silently treat read=2 as read=1 and omit unread messages.
-    return version is not None and version >= MOODLE_4_0 and getattr(c, "_read2_supported", None) is not False
+def _message_session(c):
+    with c._auth_lock:
+        uid = c.userid()
+        version = c.moodle_version
+        # Older sites can silently treat read=2 as read=1 and omit unread messages.
+        try_combined = version is not None and version >= MOODLE_4_0 and c._read2_supported is not False
+        return uid, c.session_generation, try_combined
 
 
-def _read2_failed(c):
-    if getattr(c, "_read2_supported", None) is None:
-        c._read2_supported = False
+def _remember_read2(c, generation, supported):
+    with c._auth_lock:
+        if generation == c.session_generation and (supported or c._read2_supported is None):
+            c._read2_supported = supported
 
 
 def notifications(c: ISpace, limit: int = 20, kind: str = "notifications", max_chars: int = 2000) -> list[dict]:
     """Notifications (kind='notifications') or direct messages (kind='conversations'), newest first.
     Nothing is marked as read."""
-    uid = c.userid()
-    out, failures = [], []
-    reads = (2, 0, 1) if _try_read2(c) else (0, 1)
-    for read in reads:
+    uid, generation, try_combined = _message_session(c)
+
+    def fetch(read):
+        data = c.call("core_message_get_messages", useridto=uid, useridfrom=0, type=kind, read=read,
+                      newestfirst=1, limitnum=limit)
         try:
-            data = c.call("core_message_get_messages", useridto=uid, useridfrom=0, type=kind, read=read,
-                          newestfirst=1, limitnum=limit)
-        except ISpaceError as e:
-            failures.append(e)
-            continue
-        for m in (data or {}).get("messages") or []:
-            out.append(_message_row(m, read, max_chars))
-        if read == 2:
-            c._read2_supported = True
-            break
-    if len(failures) == len(reads):
-        raise failures[-1]
-    if reads[0] == 2 and failures:
-        _read2_failed(c)
+            problems = []
+            _warnings(data, problems, kind)
+            if problems:
+                raise ISpaceError(problems[0])
+            messages = data["messages"]
+            if isinstance(messages, list):
+                return [_message_row(m, read, max_chars) for m in messages]
+        except (AttributeError, KeyError, TypeError, ValueError, OverflowError):
+            pass
+        raise ISpaceError(f"{kind}: invalid message response")
+
+    if try_combined:
+        try:
+            out = fetch(2)
+        except ISpaceError:
+            out = fetch(0) + fetch(1)
+            _remember_read2(c, generation, False)
+        else:
+            _remember_read2(c, generation, True)
+    else:
+        out = fetch(0) + fetch(1)
     return sorted(out, key=lambda x: x["ts"], reverse=True)[:limit]
 
 
 def _messages_since(c, kind, since, errors):
     """Page both read states together so changing a message's read flag cannot move its offset."""
-    uid, rows = c.userid(), {}
+    uid, generation, try_combined = _message_session(c)
+    rows = {}
     page_size = 50
 
     def scan(read, problems):
@@ -289,10 +303,11 @@ def _messages_since(c, kind, since, errors):
         return seen_ids & rows.keys(), False
 
     combined_errors = []
-    if _try_read2(c):
+    if try_combined:
         _, failed_at_start = scan(2, combined_errors)
         if not failed_at_start:
-            c._read2_supported = True
+            if not combined_errors:
+                _remember_read2(c, generation, True)
             errors.extend(combined_errors)
             return rows.values()
 
@@ -306,7 +321,7 @@ def _messages_since(c, kind, since, errors):
     if errors:
         errors[:0] = combined_errors
     elif combined_errors:
-        _read2_failed(c)
+        _remember_read2(c, generation, False)
     return rows.values()
 
 
@@ -315,7 +330,7 @@ def notice_source(c: ISpace, source: str, since: float) -> tuple[list[dict], lis
     items, errors = [], []
     try:
         if source == "announcement":
-            rows = announcements(c, max_chars=300, _errors=errors)
+            rows = announcements(c, max_chars=0, _errors=errors)
         elif source in ("label", "page"):
             rows = _module_text(c, _names(c, None), source, 300, errors)
         else:
@@ -323,7 +338,13 @@ def notice_source(c: ISpace, source: str, since: float) -> tuple[list[dict], lis
             rows = _messages_since(c, kind, int(since), errors)
         for x in rows:
             if source == "announcement":
-                key = f"post:{x['discussion']}:{x['id']}"
+                if x["discussion"] == 0 and not x["ts"]:
+                    digest = hashlib.sha256(x["text"].encode("utf-8")).hexdigest()[:12]
+                    key = f"intro:{x['id']}:{digest}"
+                elif x["ts"]:
+                    key = f"post:{x['discussion']}:{x['id']}"
+                else:
+                    continue
             elif source in ("label", "page"):
                 if not x["ts"]:
                     continue
@@ -332,7 +353,7 @@ def notice_source(c: ISpace, source: str, since: float) -> tuple[list[dict], lis
                 key = f"{source}:{x['id']}"
             items.append({"key": key, "source": source, "course": x.get("course"),
                           "title": x.get("title") or x.get("name"), "date": x["date"], "ts": x["ts"],
-                          "text": x["text"]})
+                          "text": x["text"][:300]})
     except ISpaceError as e:
         errors.append(str(e))
     except (AttributeError, KeyError, TypeError, ValueError, OverflowError):
@@ -345,8 +366,12 @@ def search_text(c: ISpace, keywords=None, courseids=None, messages: bool = True)
     pat = re.compile("|".join(map(re.escape, keywords)) if keywords else EXAM, re.I)
     rows = [("announcement", x["title"], x) for x in announcements(c, courseids, max_chars=0)]
     rows += [(x["kind"], x["name"], x) for x in course_text(c, courseids, max_chars=0)]
-    for kind, label in (("notifications", "notification"), ("conversations", "message")):
-        rows += [(label, x["title"], x) for x in notifications(c, 50, kind, 0)] if messages else []
+    if messages:
+        for kind, label in (("notifications", "notification"), ("conversations", "message")):
+            try:
+                rows += [(label, x["title"], x) for x in notifications(c, 50, kind, 0)]
+            except ISpaceError:
+                pass
     out = []
     for source, title, x in rows:
         flat, hits, end = re.sub(r"\s+", " ", title + "\n" + x["text"]), [], 0

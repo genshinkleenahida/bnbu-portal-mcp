@@ -71,7 +71,10 @@ def _kdf(z: bytes, n: int) -> bytes:
 
 def encrypt(public_key_hex: str, plaintext: bytes) -> str:
     """Return lowercase hex 04||x1||y1||C3||C2. The key is x||y in hex (a leading 04 is accepted)."""
-    if not isinstance(public_key_hex, str) or not re.fullmatch(r"(?:04)?[0-9a-fA-F]{128}", public_key_hex):
+    if not isinstance(public_key_hex, str):
+        raise ValueError("Invalid SM2 public key encoding")
+    public_key_hex = public_key_hex.strip()
+    if not re.fullmatch(r"(?:04)?[0-9a-fA-F]{128}", public_key_hex):
         raise ValueError("Invalid SM2 public key encoding")
     pk = public_key_hex[-128:]
     x, y = int(pk[:64], 16), int(pk[64:], 16)

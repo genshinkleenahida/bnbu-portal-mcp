@@ -147,18 +147,19 @@ def due_soon(c: ISpace, hours: float, now: float = 0) -> list[dict]:
 
 def notify(title: str, body: str) -> bool:
     """Desktop notification: PowerShell toast (Windows), osascript (macOS), notify-send (Linux). False if unavailable."""
+    title, body = title.replace("\x00", ""), body.replace("\x00", "")
     env = None
     if sys.platform == "win32":
         cmd, env = ["powershell", "-NoProfile", "-Command", "$ErrorActionPreference='Stop';" + _TOAST], {
             **os.environ, "T": title, "B": body}
     elif sys.platform == "darwin":
         cmd = ["osascript", "-e", "on run argv", "-e", "display notification (item 2 of argv) with title (item 1 of argv)",
-               "-e", "end run", title, body]
+               "-e", "end run", "--", title, body]
     else:
         cmd = ["notify-send", "--", title, body]
     try:
         return subprocess.run(cmd, env=env, capture_output=True, timeout=15).returncode == 0
-    except (OSError, subprocess.SubprocessError):
+    except (OSError, ValueError, subprocess.SubprocessError):
         return False
 
 
@@ -221,7 +222,7 @@ def watch(c: ISpace, interval: float = 30.0, deadlines: float = 0.0, once: bool 
         lines = []
         for n in items:
             group = n.get("from") if n["source"] == "mail" else n.get("course")
-            lines.append(f"{n['date']} {n['source']} [{group or ''}]: {n['title']}")
+            lines.append(f"{n.get('date') or '(no date)'} {n['source']} [{group or ''}]: {n['title']}")
         for r in due:
             lines.append(f"DUE {r['due']} ({r['in']}): {r['course']} / {r['name']}")
         for ln in lines:

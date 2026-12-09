@@ -13,11 +13,13 @@ SCALES = [s.split("|") for s in (
     "0-25%|26-50%|51-75%|76-100%",
     "非常不同意|不同意|中立|同意|非常同意",
     "非常不同意|不同意|一般|同意|非常同意",
+    "非常不同意|不同意|无意见|同意|非常同意",
     "非常不同意|不同意|無意見|同意|非常同意",
     "很不同意|不同意|普通|同意|很同意",
     "非常差|差|一般|好|非常好",
     "很差|差|一般|好|很好",
     "很差|差|一般|良好|优秀",
+    "很差|差|一般|良好|優秀",
     "很差|差|普通|好|很好",
     "非常不满意|不满意|一般|满意|非常满意",
     "非常不滿意|不滿意|一般|滿意|非常滿意",
@@ -33,7 +35,7 @@ def _clean_text(parts: list[str]) -> str:
 
 class _EvaluationForm(HTMLParser):
     _titles = {"te_part_title": "question", "te_info_title_a": "course", "te_info_title_d": "semester"}
-    _boundaries = {"div", "br", "p", "li", "td", "tr", "input", "label", "textarea", "script", "style"}
+    _boundaries = {"div", "p", "li", "td", "tr", "input", "label", "textarea", "script", "style"}
 
     def __init__(self):
         super().__init__(convert_charrefs=True)

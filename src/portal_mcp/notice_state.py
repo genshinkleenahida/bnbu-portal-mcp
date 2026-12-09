@@ -5,6 +5,7 @@ import time
 from collections.abc import Callable, Iterable, Iterator
 from contextlib import closing, contextmanager
 
+from ._files import open_exclusive_binary
 from .client import config_dir
 
 
@@ -13,24 +14,60 @@ _KEEP_DAYS = 120
 OUTBOX_LEASE_SECONDS = 60.0
 
 
+def _sqlite_uri(path, write: bool) -> str:
+    uri = path.as_uri()
+    if uri.startswith("file://") and not uri.startswith("file:///"):
+        # SQLite's standard URI parser requires an empty authority.
+        uri = "file://///" + uri[len("file://"):]
+    return uri + ("?mode=rw" if write else "?mode=ro")
+
+
+def _enable_wal(db: sqlite3.Connection) -> None:
+    if db.execute("PRAGMA journal_mode").fetchone()[0] == "wal":
+        return
+    # Two writers upgrading a database can block each other until one
+    # releases its lock. Retry the mode change without holding that lock.
+    deadline = time.monotonic() + 60
+    db.execute("PRAGMA busy_timeout=100")
+    try:
+        while True:
+            try:
+                db.execute("PRAGMA journal_mode=WAL").fetchone()
+                return
+            except sqlite3.OperationalError as exc:
+                if str(exc) != "database is locked" or time.monotonic() >= deadline:
+                    raise
+                time.sleep(0.02)
+    finally:
+        db.execute("PRAGMA busy_timeout=60000")
+
+
 @contextmanager
 def _transaction(write: bool) -> Iterator[sqlite3.Connection | None]:
-    path = config_dir() / "notice_state.sqlite3"
+    path = (config_dir() / "notice_state.sqlite3").absolute()
     if write:
         path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        if os.name == "posix":
+            path.parent.chmod(0o700)
         # SQLite derives the journal permissions from the database. Set them at creation.
         try:
-            fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+            with open_exclusive_binary(path):
+                pass
         except FileExistsError:
             pass
-        else:
-            os.close(fd)
+        if path.is_symlink():
+            raise OSError("Reminder state path is a symbolic link.")
+        if os.name == "posix":
+            path.chmod(0o600)
     elif not path.exists():
         yield None
         return
+    elif path.is_symlink():
+        raise OSError("Reminder state path is a symbolic link.")
 
-    uri = path.resolve().as_uri() + ("?mode=rw" if write else "?mode=ro")
-    with closing(sqlite3.connect(uri, uri=True)) as db, db:
+    with closing(sqlite3.connect(_sqlite_uri(path, write), uri=True, timeout=60)) as db, db:
+        if write:
+            _enable_wal(db)
         db.execute("BEGIN IMMEDIATE" if write else "BEGIN")
         if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='sources'").fetchone():
             if not write:

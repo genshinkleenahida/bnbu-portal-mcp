@@ -12,8 +12,10 @@ import sys
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from copy import deepcopy
 from datetime import datetime, timedelta, timezone
+from http.cookiejar import CookieJar, DefaultCookiePolicy
 from itertools import count
 from pathlib import Path
 from urllib.parse import parse_qs, parse_qsl, unquote, urlencode, urljoin, urlparse, urlunparse
@@ -21,6 +23,7 @@ from urllib.parse import parse_qs, parse_qsl, unquote, urlencode, urljoin, urlpa
 import httpx
 
 from . import html_parse
+from ._files import open_exclusive_binary, sanitize_filename
 
 TZ = timezone(timedelta(hours=8))  # BNBU is UTC+8 all year
 MOODLE_4_0 = 2022041900
@@ -103,10 +106,19 @@ def fmt_time(ts) -> str | None:
     return datetime.fromtimestamp(int(ts), TZ).strftime("%Y-%m-%d %H:%M (%a) UTC+8") if ts else None
 
 
+def normalize_iso8601(value: str) -> str:
+    """Normalize timezone and fractional seconds for datetime.fromisoformat on Python 3.10."""
+    if value.endswith("Z"):
+        value = value[:-1] + "+00:00"
+    value = re.sub(r"([ T]\d{2}:\d{2}:\d{2})[.,]([0-9]+)",
+                   lambda m: m[1] + "." + m[2][:6].ljust(6, "0"), value)
+    return re.sub(r"([+-][0-9]{2})([0-9]{2})$", r"\1:\2", value)
+
+
 def html_to_text(s) -> str:
     """HTML to readable plain text."""
     s = re.sub(r"(?is)<(script|style).*?</\1>", "", s or "")
-    s = re.sub(r"(?i)<li[^>]*>", "\n- ", s)
+    s = re.sub(r"(?i)<li\b[^>]*>", "\n- ", s)
     s = re.sub(r"(?i)</?(p|div|br|tr|h\d|ul|ol|table|blockquote)\b[^>]*>", "\n", s)
     s = html.unescape(re.sub(r"<[^>]+>", "", s))
     return re.sub(r"\n\s*", "\n", re.sub(r"[^\S\n]+", " ", s)).strip()
@@ -170,6 +182,14 @@ def _hidden_fields(form: dict) -> dict:
             and control.attrs.get("name") and "disabled" not in control.attrs}
 
 
+def _include_submission_statement(form: dict, data: dict) -> None:
+    for control in form["controls"]:
+        attrs = control.attrs
+        if (attrs.get("name") == "submissionstatement" and "disabled" not in attrs
+                and attrs.get("type", "").lower() != "hidden"):
+            data["submissionstatement"] = attrs.get("value") or "1"
+
+
 def _url_matches(link: str, filename: str) -> bool:
     try:
         return filename in urlparse(link).path.split("/")
@@ -211,7 +231,10 @@ class ISpace:
     """
 
     def __init__(self) -> None:
-        self.http = httpx.Client(timeout=60, follow_redirects=True,
+        # HTTPX extracts Set-Cookie even with redirects disabled. Keep its
+        # automatic jar empty; the web session owns the cookies explicitly.
+        self.http = httpx.Client(timeout=60, follow_redirects=False,
+                                 cookies=CookieJar(policy=DefaultCookiePolicy(allowed_domains=())),
                                  limits=httpx.Limits(max_connections=8, max_keepalive_connections=8))
         self.site_url = base_url()
         self.session_generation = 0
@@ -220,6 +243,7 @@ class ISpace:
         self._uid: int | None = None
         self._sesskey: str | None = None
         self._web_ok = False
+        self._web_cookies = httpx.Cookies()
         self._fullname: str | None = None
         self._auth_lock = threading.RLock()
         self._cache_lock = threading.Lock()
@@ -229,7 +253,8 @@ class ISpace:
         self._read2_supported: bool | None = None
 
     def _ws_mode(self) -> bool:
-        return bool(os.environ.get("ISPACE_TOKEN") or self._token)
+        with self._auth_lock:
+            return bool(os.environ.get("ISPACE_TOKEN") or self._token)
 
     # ---- auth ----
     def ensure_web(self) -> None:
@@ -244,7 +269,8 @@ class ISpace:
             self.session_generation += 1
             self._web_ok = False
             self._sesskey = self._uid = self._fullname = self.moodle_version = None
-            self.http.cookies.clear()
+            self._read2_supported = None
+            self._web_cookies = httpx.Cookies()
             self._clear_cache()
 
     def _local_url(self, base: str, location: str) -> str:
@@ -256,17 +282,17 @@ class ISpace:
             raise ISpaceError("iSpace URL points to an untrusted origin.")
         return url
 
-    def _login_page_get(self, url: str, response=None) -> httpx.Response:
+    def _login_page_get(self, url: str, session, response=None) -> httpx.Response:
         retry_transport = True
         for _ in range(7):
             if response is None:
                 try:
-                    response = self.http.get(url, follow_redirects=False)
+                    response = self._request("GET", url, session=session)
                 except httpx.TransportError:
                     if not retry_transport:
                         raise
                     retry_transport = False
-                    response = self.http.get(url, follow_redirects=False)
+                    response = self._request("GET", url, session=session)
             if response.status_code not in _GET_REDIRECTS or not response.headers.get("Location"):
                 return response.raise_for_status()
             url = self._local_url(str(response.url), response.headers["Location"])
@@ -277,27 +303,30 @@ class ISpace:
         """Moodle login/index.php form (not BNBU SSO SPA). Sets MoodleSession + sesskey."""
         user, pw = get_credentials()
         login = f"{self.site_url}/login/index.php"
+        cookies = httpx.Cookies()
+        session = self.session_generation, cookies
         try:
-            page = self._login_page_get(login)
+            page = self._login_page_get(login, session)
             logintoken = _input_value(page.text, "logintoken")
             if not logintoken:
                 raise ISpaceError("iSpace login page has no logintoken (unexpected HTML).")
-            r = self.http.post(login, follow_redirects=False, data={
+            r = self._request("POST", login, session=session, data={
                 "username": user, "password": pw, "logintoken": logintoken, "anchor": ""})
-            page_text = self._login_page_get(login, r).text
+            page_text = self._login_page_get(login, session, r).text
             if _login_page(page_text):
                 raise ISpaceError("iSpace login failed: invalid credentials.")
             sesskey = self._extract_sesskey(page_text)
             if not sesskey:
-                page_text = self._login_page_get(f"{self.site_url}/my/").text
+                page_text = self._login_page_get(f"{self.site_url}/my/", session).text
                 sesskey = self._extract_sesskey(page_text)
         except httpx.HTTPError as e:
             raise ISpaceError(f"Could not log in to iSpace ({type(e).__name__}).") from None
-        if "MoodleSession" not in self.http.cookies:
+        if "MoodleSession" not in cookies:
             raise ISpaceError("iSpace login failed: no session cookie (check username/password).")
         if not sesskey:
             raise ISpaceError("iSpace login ok but no sesskey found on the dashboard.")
         self._sesskey = sesskey
+        self._web_cookies = cookies
         if self.moodle_version is None and html_parse.extract_elements(page_text, predicate=lambda attrs: (
                 attrs.get("id") in ("courseindex", "theme_boost-drawers-courseindex", "theme_boost-drawers-blocks")
                 or (attrs.get("data-region") == "mainpage" and _has_class(attrs, "drawers")))):
@@ -316,9 +345,9 @@ class ISpace:
         """Optional mobile/WS token via login/token.php. Used only on the webservice path."""
         user, pw = get_credentials()
         try:
-            d = self.http.post(f"{self.site_url}/login/token.php", follow_redirects=False,
-                               data={"username": user, "password": pw, "service": "moodle_mobile_app"}
-                               ).raise_for_status().json()
+            d = self._request("POST", f"{self.site_url}/login/token.php",
+                              data={"username": user, "password": pw, "service": "moodle_mobile_app"}
+                              ).raise_for_status().json()
         except (httpx.HTTPError, ValueError) as e:
             raise ISpaceError(f"Could not log in to iSpace ({type(e).__name__}).") from None
         if not isinstance(d, dict):
@@ -328,19 +357,39 @@ class ISpace:
         return d["token"]
 
     def token(self) -> str:
-        if not self._token:
-            self._token = os.environ.get("ISPACE_TOKEN") or self._login()
-        return self._token
+        with self._auth_lock:
+            if not self._token:
+                self._token = os.environ.get("ISPACE_TOKEN") or self._login()
+            return self._token
 
     # ---- transport ----
+    def _request(self, method: str, url: str, *, session=None, stream=False, **kwargs) -> httpx.Response:
+        request = self.http.build_request(method, url, **kwargs)
+        request.headers.pop("cookie", None)
+        if session is not None:
+            with self._auth_lock:
+                session[1].set_cookie_header(request)
+        response = self.http.send(request, follow_redirects=False, stream=stream)
+        if not stream:
+            self._merge_web_cookies(session, response)
+        return response
+
+    def _merge_web_cookies(self, session, response: httpx.Response) -> None:
+        if session is not None and "Set-Cookie" in response.headers:
+            generation, cookies = session
+            with self._auth_lock:
+                if generation == self.session_generation:
+                    cookies.extract_cookies(response)
+
     def _web_request(self, operation, read: bool):
         renew = retry_transport = read
         while True:
             with self._auth_lock:
                 self.ensure_web()
-                generation, sesskey = self.session_generation, self._sesskey
+                generation = self.session_generation
+                sesskey, session = self._sesskey, (generation, self._web_cookies)
             try:
-                return operation(sesskey)
+                return operation(sesskey, session)
             except httpx.TransportError:
                 if not retry_transport:
                     raise
@@ -354,11 +403,14 @@ class ISpace:
                 renew = False
 
     @staticmethod
-    def _check_web_response(response: httpx.Response) -> None:
+    def _web_expired() -> ISpaceError:
+        error = ISpaceError("iSpace web session expired.")
+        error.errorcode = "requirelogin"
+        return error
+
+    def _check_web_response(self, response: httpx.Response) -> None:
         if response.status_code in _GET_REDIRECTS | {401, 403} or _login_page(response.text):
-            error = ISpaceError("iSpace web session expired.")
-            error.errorcode = "requirelogin"
-            raise error
+            raise self._web_expired()
 
     def _clear_cache(self) -> None:
         with self._cache_lock:
@@ -379,7 +431,7 @@ class ISpace:
 
     def _write_post(self, url: str, **kwargs) -> httpx.Response:
         try:
-            return self.http.post(url, follow_redirects=False, **kwargs)
+            return self._request("POST", url, **kwargs)
         finally:
             self._clear_cache()
 
@@ -393,10 +445,10 @@ class ISpace:
         read = method in _READ_METHODS
         payload = [{"index": 0, "methodname": method, "args": args or {}}]
 
-        def request(sesskey):
+        def request(sesskey, session):
             url = f"{self.site_url}/lib/ajax/service.php"
-            kw = {"params": {"sesskey": sesskey}, "json": payload}
-            r = self.http.post(url, follow_redirects=False, **kw) if read else self._write_post(url, **kw)
+            kw = {"params": {"sesskey": sesskey}, "json": payload, "session": session}
+            r = self._request("POST", url, **kw) if read else self._write_post(url, **kw)
             self._check_web_response(r)
             body = r.json()
             row = body[0] if isinstance(body, list) and body else body
@@ -430,11 +482,12 @@ class ISpace:
     def _call_ws(self, fn: str, **params):
         read = fn in _READ_METHODS
         for retry in (True, False):
-            tok = self.token()
+            with self._auth_lock:
+                tok, generation = self.token(), self.session_generation
             try:
                 url = f"{self.site_url}/webservice/rest/server.php"
                 data = {**_flatten(params), "wstoken": tok, "wsfunction": fn, "moodlewsrestformat": "json"}
-                r = self.http.post(url, data=data, follow_redirects=False) if read else self._write_post(url, data=data)
+                r = self._request("POST", url, data=data) if read else self._write_post(url, data=data)
                 d = r.raise_for_status().json()
             except (httpx.HTTPError, ValueError) as e:
                 raise ISpaceError(f"{fn}: request failed ({type(e).__name__})") from None
@@ -442,25 +495,41 @@ class ISpace:
                 # A renewed login may belong to another user. Callers that snapshot
                 # session_generation (notice collection) discard the mixed result.
                 if d.get("errorcode") == "invalidtoken" and not os.environ.get("ISPACE_TOKEN"):
-                    self._token = self._uid = self._fullname = None
-                    self.moodle_version = None
-                    self.session_generation += 1
-                    self._clear_cache()
+                    with self._auth_lock:
+                        if generation == self.session_generation:
+                            self._token = None
+                            self._invalidate_web(generation)
                     if read and retry:
                         continue
                 raise ISpaceError(f"{fn}: {redact(str(d.get('message')), tok)}")
             return redact(d, tok)
 
     def get_html(self, path: str, **params) -> str:
+        page, _, _ = self._get_html_session(path, **params)
+        return page
+
+    def _get_html_session(self, path: str, **params):
         site_path = urlparse(self.site_url).path.rstrip("/")
         if site_path and path.startswith("/") and not path.startswith(("//", site_path + "/")):
             path = path.lstrip("/")
         url = self._local_url(f"{self.site_url}/", path)
 
-        def request(_sesskey):
-            r = self.http.get(url, params=params or None, follow_redirects=False)
-            self._check_web_response(r)
-            return r.raise_for_status().text
+        def request(sesskey, session):
+            target, query = url, params or None
+            for hop in range(7):
+                r = self._request("GET", target, params=query, session=session)
+                if r.status_code in (401, 403) or _login_page(r.text):
+                    raise self._web_expired()
+                if r.status_code in _REDIRECTS and r.headers.get("Location"):
+                    target = self._local_url(str(r.url), r.headers["Location"])
+                    if urlparse(target).path.endswith("/login/index.php"):
+                        raise self._web_expired()
+                    if r.status_code in _GET_REDIRECTS:
+                        if hop == 6:
+                            raise ISpaceError("iSpace page redirected too many times.")
+                        query = None
+                        continue
+                return r.raise_for_status().text, sesskey, session
 
         try:
             return self._web_request(request, True)
@@ -529,6 +598,10 @@ class ISpace:
         raise ISpaceError("Could not determine Moodle user id.")
 
     def site_info(self) -> dict:
+        with self._auth_lock:
+            return self._site_info()
+
+    def _site_info(self) -> dict:
         try:
             d = self.call("core_webservice_get_site_info")
             if isinstance(d, dict) and "userid" in d:
@@ -578,6 +651,8 @@ class ISpace:
         cid = int(courseid)
 
         def fetch():
+            with self._auth_lock:
+                generation = self.session_generation
             raw = self.ajax("core_courseformat_get_state", {"courseid": cid})
             try:
                 state = json.loads(raw) if isinstance(raw, str) else raw
@@ -585,8 +660,9 @@ class ISpace:
                 state = None
             if not isinstance(state, dict):
                 raise ISpaceError(f"Course {cid}: invalid course state response.")
-            if self.moodle_version is None:
-                self.moodle_version = MOODLE_4_0
+            with self._auth_lock:
+                if generation == self.session_generation and self.moodle_version is None:
+                    self.moodle_version = MOODLE_4_0
             return state
 
         return self._cached(("course_state", cid), fetch)
@@ -678,6 +754,10 @@ class ISpace:
             calendar = pool.submit(self._assign_dues_from_calendar)
             states = self._course_states_map(ids)
             due_by_cmid = calendar.result()
+        failures = {cid: state for cid, state in states.items() if isinstance(state, ISpaceError)}
+        if failures and (courseids or len(failures) == len(ids)):
+            detail = "; ".join(f"{cid}: {error}" for cid, error in failures.items())
+            raise ISpaceError(f"Could not read assignments for course(s) {detail}")
         rows = []
         for cid, state in states.items():
             if isinstance(state, ISpaceError):
@@ -712,12 +792,15 @@ class ISpace:
             for e in events:
                 if e.get("modulename") != "assign" and e.get("component") != "mod_assign":
                     continue
-                url = (e.get("action") or {}).get("url") or e.get("url") or ""
-                parsed = urlparse(html.unescape(url))
-                course_module = e.get("cmid")
-                if not course_module and parsed.path.endswith("/mod/assign/view.php"):
-                    course_module = parse_qs(parsed.query).get("id", [None])[0]
-                cmid = int(course_module or e.get("instance") or 0)
+                course_module = str(e.get("cmid") or "")
+                if not course_module.isdecimal():
+                    for url in ((e.get("action") or {}).get("url"), e.get("url")):
+                        parsed = urlparse(html.unescape(url or ""))
+                        if parsed.path.endswith("/mod/assign/view.php"):
+                            course_module = parse_qs(parsed.query).get("id", [""])[0]
+                            if course_module.isdecimal():
+                                break
+                cmid = int(course_module) if course_module.isdecimal() else 0
                 if cmid and e.get("eventtype") in ("due", "gradingdue", None, ""):
                     ts = int(e.get("timesort") or e.get("timestart") or 0)
                     if ts and (cmid not in out or e.get("eventtype") == "due"):
@@ -807,8 +890,6 @@ class ISpace:
         if not _same_origin(fileurl, self.site_url):
             raise ISpaceError("Refusing to download: iSpace origin required.")
         stream_token = self._ws_mode()
-        if not stream_token:
-            self.ensure_web()
         return self._download_bytes(self._file_url(fileurl, stream_token), dest_dir, stream_token)
 
     def _file_url(self, url: str, stream_token: bool) -> str:
@@ -820,27 +901,32 @@ class ISpace:
 
     def _download_bytes(self, url: str, dest_dir: str, stream_token: bool) -> dict:
         dest = Path(dest_dir).expanduser() if dest_dir else Path.home() / "Downloads" / "ispace"
-        redirects_left = 6
-        retry_transport = True
-        try:
-            while True:
+
+        def download(_sesskey, session):
+            target = url
+            for hop in range(7):
+                r = self._request("GET", target, session=session, stream=True)
                 try:
-                    with self.http.stream("GET", url, follow_redirects=False) as r:
+                    with closing(r):
                         next_url = self._download_redirect(r, stream_token)
                         if next_url is None:
                             name = unquote(urlparse(str(r.url)).path.rsplit("/", 1)[-1])
-                            name = re.sub(r'[\\/:*?"<>|\x00-\x1f]', "_", name).strip(" .") or "download"
                             dest.mkdir(parents=True, exist_ok=True)
-                            return self._write_download(dest, name, r)
-                except httpx.TransportError:
-                    if not retry_transport:
-                        raise
-                    retry_transport = False
-                    continue
-                if not redirects_left:
+                            return self._write_download(dest, sanitize_filename(name, "download"), r)
+                finally:
+                    # Release the connection before taking the auth lock.
+                    self._merge_web_cookies(session, r)
+                if hop == 6:
                     raise ISpaceError("Download redirected too many times.")
-                redirects_left -= 1
-                url = next_url
+                target = next_url
+
+        try:
+            if not stream_token:
+                return self._web_request(download, True)
+            try:
+                return download(None, None)
+            except httpx.TransportError:
+                return download(None, None)
         except (httpx.HTTPError, OSError) as e:
             raise ISpaceError(f"Download failed ({type(e).__name__}).") from None
 
@@ -849,11 +935,21 @@ class ISpace:
         status = response.status_code
         location = response.headers.get("Location")
         if status in _REDIRECTS and location:
-            return self._local_url(base, location)
+            target = self._local_url(base, location)
+            if not stream_token and urlparse(target).path.endswith("/login/index.php"):
+                raise self._web_expired()
+            return target
+        if not stream_token and status in (401, 403):
+            raise self._web_expired()
         ctype = response.headers.get("content-type", "").lower()
         if status != 200 or "json" in ctype:
             raise ISpaceError(f"Download refused by the server (HTTP {status}).")
         disposition = response.headers.get("content-disposition", "").lower()
+        if (not stream_token and not disposition.startswith("attachment")
+                and ("html" in ctype or response.is_stream_consumed and (not ctype or ctype.startswith("text/")))):
+            response.read()
+            if _login_page(response.text):
+                raise self._web_expired()
         if "html" not in ctype or disposition.startswith("attachment") or _url_matches(base, "pluginfile.php"):
             return None
         response.read()
@@ -869,7 +965,7 @@ class ISpace:
         for i in count():
             target = dest / (f"{filename.stem} ({i}){filename.suffix}" if i else name)
             try:
-                file = open(target, "xb")
+                file = open_exclusive_binary(target)
             except FileExistsError:
                 continue
             try:
@@ -910,9 +1006,11 @@ class ISpace:
             note = "Warning: Moodle reports the assignment is already submitted for grading. The assignment may have drafts disabled."
         elif status == "draft":
             note = "Saved as a draft; not yet submitted for grading."
+        elif status == "new":
+            raise ISpaceError("Moodle still reports no submission after saving.")
         else:
             note = "Save requested. Moodle did not confirm a draft or submitted status."
-        return {"saved": True, "assignid": int(assignid), "files": [p.name for p in paths],
+        return {"saved": status in ("draft", "submitted"), "assignid": int(assignid), "files": [p.name for p in paths],
                 "status": status, "note": note}
 
     def _check_form_post(self, response: httpx.Response) -> None:
@@ -921,13 +1019,16 @@ class ISpace:
             if not urlparse(url).path.endswith("/login/index.php"):
                 return
         elif response.is_success and not _login_page(response.text):
-            return
+            file_picker = any(attrs.get("name") == "files_filemanager" for attrs in html_parse.parse_inputs(response.text))
+            if not file_picker or not html_parse.extract_elements(
+                    response.text, predicate=lambda attrs: _has_class(attrs, "alert-danger", "ferror", "invalid-feedback")):
+                return
         raise ISpaceError("iSpace did not accept the assignment form.")
 
     def _upload_web(self, cmid: int, paths: list[Path]) -> dict:
         """Web mode assignid is the course-module id (mod/assign/view.php?id=)."""
         path = "/mod/assign/view.php"
-        html_page = self.get_html(path, id=cmid, action="editsubmission")
+        html_page, session_key, session = self._get_html_session(path, id=cmid, action="editsubmission")
         for form in html_parse.parse_forms(html_page):
             hidden = _hidden_fields(form)
             if "files_filemanager" in hidden:
@@ -939,7 +1040,7 @@ class ISpace:
             raise ISpaceError("Could not find draft itemid on the submission form.")
         base = f"{self.site_url}{path}?id={cmid}&action=editsubmission"
         action = self._local_url(base, form["action"] or path)
-        sesskey = hidden.get("sesskey") or self._extract_sesskey(html_page) or self._sesskey
+        sesskey = hidden.get("sesskey") or self._extract_sesskey(html_page) or session_key
         client_m = re.search(r'"client_id"\s*:\s*"(\w+)"', html_page)
         client_id = client_m.group(1) if client_m else ""
         ctx_m = re.search(r'"context"\s*:\s*\{\s*"id"\s*:\s*(\d+)', html_page)
@@ -957,7 +1058,7 @@ class ISpace:
         try:
             for p in paths:
                 with open(p, "rb") as fh:
-                    r = self._write_post(f"{self.site_url}/repository/repository_ajax.php",
+                    r = self._write_post(f"{self.site_url}/repository/repository_ajax.php", session=session,
                                          params={"action": "upload"},
                                          data={"repo_id": repo_id, "title": p.name, "ctx_id": ctx_id, "itemid": itemid,
                                                "env": "filemanager", "sesskey": sesskey, "client_id": client_id,
@@ -970,8 +1071,9 @@ class ISpace:
             raise ISpaceError("Upload failed.") from None
         hidden.setdefault("_qf__mod_assign_submission_form", "1")
         hidden.update({"id": str(cmid), "action": "savesubmission", "sesskey": sesskey, "files_filemanager": itemid})
+        _include_submission_statement(form, hidden)
         try:
-            self._check_form_post(self._write_post(action, data=hidden))
+            self._check_form_post(self._write_post(action, session=session, data=hidden))
         except httpx.HTTPError as e:
             raise ISpaceError(f"save_submission failed ({type(e).__name__}).") from None
         return self._saved_submission(cmid, paths)
@@ -985,7 +1087,7 @@ class ISpace:
             return {"submitted": True, "assignid": int(assignid)}
         cmid = int(assignid)
         path = "/mod/assign/view.php"
-        page = self.get_html(path, id=cmid, action="submit")
+        page, sesskey, session = self._get_html_session(path, id=cmid, action="submit")
         for form in html_parse.parse_forms(page):
             data = _hidden_fields(form)
             names = {control.attrs.get("name", "") for control in form["controls"]}
@@ -998,18 +1100,17 @@ class ISpace:
         action = self._local_url(f"{self.site_url}{path}?id={cmid}&action=submit", form["action"] or path)
         data.setdefault("id", str(cmid))
         data.setdefault("action", "confirmsubmit")
-        data.setdefault("sesskey", self._extract_sesskey(page) or self._sesskey)
+        data.setdefault("sesskey", self._extract_sesskey(page) or sesskey)
+        _include_submission_statement(form, data)
         for control in form["controls"]:
             attrs = control.attrs
             name = attrs.get("name")
             if "disabled" in attrs:
                 continue
-            if name == "submissionstatement" and attrs.get("type", "").lower() != "hidden":
-                data[name] = attrs.get("value") or "1"
             if name == "submitbutton":
                 data.setdefault(name, attrs.get("value") or control.text or "Continue")
         try:
-            self._check_form_post(self._write_post(action, data=data))
+            self._check_form_post(self._write_post(action, session=session, data=data))
         except httpx.HTTPError as e:
             raise ISpaceError(f"submit_for_grading failed ({type(e).__name__}).") from None
         if self.submission_status(cmid).get("status") != "submitted":
@@ -1123,7 +1224,7 @@ class ISpace:
             attrs = times[0].attrs
             try:
                 if attrs.get("datetime"):
-                    date = datetime.fromisoformat(attrs["datetime"].replace("Z", "+00:00"))
+                    date = datetime.fromisoformat(normalize_iso8601(attrs["datetime"]))
                     if date.tzinfo is None:
                         date = date.replace(tzinfo=TZ)
                 else:
@@ -1139,10 +1240,13 @@ class ISpace:
         page = self.get_html("/mod/page/view.php", id=int(cmid))
         boxes = html_parse.extract_elements(page, predicate=lambda attrs: _has_class(attrs, "generalbox")
                                             and _has_class(attrs, "box"))
+        body = [box for box in boxes if box.attrs.get("id") != "intro"]
+        if body:
+            boxes = body
         if not boxes:
             boxes = html_parse.extract_elements(page, predicate=lambda attrs: attrs.get("role") == "main"
                                                 or attrs.get("id") == "region-main")
-        text = html_to_text(boxes[0].inner_html if boxes else "")
+        text = "\n".join(filter(None, (html_to_text(box.inner_html) for box in boxes)))
         if not text:
             return None
         return {"id": int(cmid), "course": course_name, "kind": "page", "name": name or f"page-{cmid}",
